@@ -51,6 +51,28 @@ func cascadeReserveParams(exit *inventory.Node, p map[string]string) error {
 		p["ENDPOINT_V6"] = net.JoinHostPort(ip.String(), p["PORT"])
 	}
 
+	delete(p, "CASCADE_TLS_NAME")
+	switch cfg["RESERVE_TRANSPORT"] {
+	case "none":
+		return nil
+	case "xhttp":
+		if exit.Modules["nginx-tls"]["enabled"] == false {
+			return fmt.Errorf("cascade-awg0: для XHTTP включите nginx-tls на выходе")
+		}
+		name, err := tunnelName(exit)
+		if err != nil || !validRealityName(name) || !contains(names(exit.Modules["nginx-tls"]["names"]), name) {
+			return fmt.Errorf("cascade-awg0: для XHTTP нужно имя из nginx-tls.names выхода")
+		}
+		p["CASCADE_TLS_NAME"] = name
+		return nil
+	case "reality":
+		if cfg["REALITY_SERVER_NAME"] == "" {
+			return fmt.Errorf("cascade-awg0: для Reality укажите reality_server_name")
+		}
+	case "":
+	default:
+		return fmt.Errorf("cascade-awg0: неизвестный reserve_transport")
+	}
 	name := cfg["REALITY_SERVER_NAME"]
 	if name == "" {
 		return nil
@@ -74,12 +96,17 @@ func cascadeReserveParams(exit *inventory.Node, p map[string]string) error {
 }
 
 func prepareCascadeReserve(exit *inventory.Node, p map[string]string, sec *secrets.Store, ns string, changed *bool) error {
-	if err := cascadeReserveParams(exit, p); err != nil || p["REALITY_NAME"] == "" {
+	if err := cascadeReserveParams(exit, p); err != nil || (p["REALITY_NAME"] == "" && p["CASCADE_TLS_NAME"] == "") {
 		return err
 	}
 	p["XRAY_VERSION"], p["XRAY_SHA256_AMD64"], p["XRAY_SHA256_ARM64"] = XrayVersion, xraySHA256AMD64, xraySHA256ARM64
 	p["SINGBOX_VERSION"], p["SINGBOX_SHA256_AMD64"], p["SINGBOX_SHA256_ARM64"] = SingBoxVersion, singboxSHA256AMD, singboxSHA256ARM
 
+	if p["CASCADE_TLS_NAME"] != "" {
+		id, err := ensure(sec, ns+"xhttp_uuid", cascadeUUID, changed)
+		p["CASCADE_UUID"] = id
+		return err
+	}
 	private, err := ensure(sec, ns+"reality_private", func() (string, error) {
 		key, err := ecdh.X25519().GenerateKey(rand.Reader)
 		if err != nil {
@@ -103,15 +130,7 @@ func prepareCascadeReserve(exit *inventory.Node, p map[string]string, sec *secre
 	} else {
 		p["REALITY_PUBLIC"] = base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes())
 	}
-	p["REALITY_UUID"], err = ensure(sec, ns+"reality_uuid", func() (string, error) {
-		var uuid [16]byte
-		if _, err := rand.Read(uuid[:]); err != nil {
-			return "", err
-		}
-		uuid[6] = (uuid[6] & 0x0f) | 0x40
-		uuid[8] = (uuid[8] & 0x3f) | 0x80
-		return fmt.Sprintf("%x-%x-%x-%x-%x", uuid[:4], uuid[4:6], uuid[6:8], uuid[8:10], uuid[10:]), nil
-	}, changed)
+	p["REALITY_UUID"], err = ensure(sec, ns+"reality_uuid", cascadeUUID, changed)
 	if err != nil {
 		return err
 	}
@@ -121,4 +140,14 @@ func prepareCascadeReserve(exit *inventory.Node, p map[string]string, sec *secre
 		return hex.EncodeToString(id[:]), err
 	}, changed)
 	return err
+}
+
+func cascadeUUID() (string, error) {
+	var uuid [16]byte
+	if _, err := rand.Read(uuid[:]); err != nil {
+		return "", err
+	}
+	uuid[6] = (uuid[6] & 0x0f) | 0x40
+	uuid[8] = (uuid[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", uuid[:4], uuid[4:6], uuid[6:8], uuid[8:10], uuid[10:]), nil
 }

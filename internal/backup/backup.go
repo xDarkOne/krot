@@ -36,7 +36,7 @@ var ByModule = map[string][]string{
 	"xray":          {"etc/vpnkit/users.json", "etc/vpnkit/xray.env", "usr/local/sbin/vpnkit-gen.py", "etc/systemd/system/xray.service"},
 	"hysteria2":     {"etc/vpnkit/hy2.env", "etc/systemd/system/sing-box.service.d/10-vpnkit-single-config.conf"},
 	"subscriptions": {"etc/vpnkit/sub.env"},
-	"mtproxy":       {"etc/vpnkit/mtproxy.env", "etc/vpnkit/users.json", "etc/systemd/system/telemt.service"},
+	"mtproxy":       {"etc/vpnkit/mtproxy.env", "etc/vpnkit/users.json"},
 }
 
 const markerDir = "var/lib/vpnkit/modules/"
@@ -135,12 +135,31 @@ type Report struct {
 // Verify расшифровывает копию ключом пульта и проверяет содержимое (без распаковки на диск).
 func Verify(path, role string) (Report, error) {
 	rep := Report{Top: map[string]int{}}
-	err := walk(path, func(h *tar.Header, _ io.Reader) error {
+	have := map[string]bool{}
+	var mods []string
+	mtproxyUnit := "etc/systemd/system/telemt.service"
+	err := walk(path, func(h *tar.Header, r io.Reader) error {
 		if h.Typeflag == tar.TypeReg {
 			rep.Files++
 			rep.Bytes += h.Size
 		}
 		name := strings.TrimPrefix(h.Name, "./")
+		have[name] = true
+		if h.Typeflag == tar.TypeReg && strings.HasPrefix(name, markerDir) {
+			mods = append(mods, strings.TrimPrefix(name, markerDir))
+		}
+		if name == "etc/vpnkit/mtproxy.env" && h.Typeflag == tar.TypeReg {
+			content, err := io.ReadAll(io.LimitReader(r, 64<<10))
+			if err != nil {
+				return err
+			}
+			for _, line := range strings.Split(string(content), "\n") {
+				if strings.TrimSpace(line) == "BACKEND=mtproxyl" {
+					mtproxyUnit = "etc/systemd/system/mtproxyl-telemt.service"
+					break
+				}
+			}
+		}
 		top := name
 		if parts := strings.SplitN(name, "/", 3); len(parts) >= 2 {
 			top = parts[0] + "/" + parts[1]
@@ -151,22 +170,15 @@ func Verify(path, role string) (Report, error) {
 	if err != nil {
 		return rep, err
 	}
-	have := map[string]bool{}
-	var mods []string
-	_ = walk(path, func(h *tar.Header, _ io.Reader) error {
-		name := strings.TrimPrefix(h.Name, "./")
-		have[name] = true
-		if h.Typeflag == tar.TypeReg && strings.HasPrefix(name, markerDir) {
-			mods = append(mods, strings.TrimPrefix(name, markerDir))
-		}
-		return nil
-	})
 	var want []string
 	if len(mods) > 0 { // узел ставил установщик — требования по его модулям
 		sort.Strings(mods)
 		rep.Modules = mods
 		for _, m := range mods {
 			want = append(want, ByModule[m]...)
+			if m == "mtproxy" {
+				want = append(want, mtproxyUnit)
+			}
 		}
 	} else { // в копии нет меток установщика — значит, это не копия узла krot
 		rep.Missing = append(rep.Missing, markerDir+"* (метки модулей krot)")
@@ -239,11 +251,13 @@ func walk(path string, fn func(*tar.Header, io.Reader) error) error {
 	if err != nil {
 		return err
 	}
+	defer gz.Close()
 	tr := tar.NewReader(gz)
 	for {
 		h, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			_, err = io.Copy(io.Discard, gz)
+			return err
 		}
 		if err != nil {
 			return err

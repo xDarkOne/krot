@@ -5,9 +5,13 @@
 : "${VK_NODE:?}" "${VK_EXIT_IP:=}" "${VK_PEER_NAME:=}" "${VK_PEER_TUN:=}" "${VK_PEER_PUBLIC:=}" "${VK_PEER_TCP:=}"
 : "${VK_SERVICES_EXTRA:=}" "${VK_TG_TOKEN:=}" "${VK_TG_CHATS:=}"
 [ -s "$VK_RUN/src/vpnkit-watch.sh" ] || die "нет файла vpnkit-watch.sh от пульта"
+[ -s "$VK_RUN/src/vpnkit-load.py" ] || die "нет файла vpnkit-load.py от пульта"
+[ -s "$VK_RUN/src/vpnkit-versions.sh" ] || die "нет файла vpnkit-versions.sh от пульта"
 apt_install curl bind9-dnsutils openssl iputils-ping
 
 put /usr/local/sbin/vpnkit-watch.sh 755 < "$VK_RUN/src/vpnkit-watch.sh"
+put /usr/local/sbin/vpnkit-load 755 < "$VK_RUN/src/vpnkit-load.py"
+put /usr/local/sbin/vpnkit-versions 755 < "$VK_RUN/src/vpnkit-versions.sh"
 mkdir -p /etc/vpnkit; chmod 700 /etc/vpnkit
 cat <<CONF | put /etc/vpnkit/watch.conf 600
 # vpnkit-watch ($VK_NODE). Пишет пульт.
@@ -30,5 +34,8 @@ printf '[Unit]\nDescription=vpnkit: проверка узла\nAfter=network-onl
 printf '[Unit]\nDescription=vpnkit: проверка узла каждые 5 минут\n[Timer]\nOnBootSec=3min\nOnUnitActiveSec=5min\n[Install]\nWantedBy=timers.target\n' \
   | put /etc/systemd/system/vpnkit-watch.timer 644
 [ -e /etc/systemd/system/timers.target.wants/vpnkit-watch.timer ] || echo vpnkit-watch.timer >> "$VK_RUN/created.list"
+printf '[Unit]\nDescription=vpnkit: сбор нагрузки\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/vpnkit-load\n' | put /etc/systemd/system/vpnkit-load.service 644
+printf '[Unit]\nDescription=vpnkit: сбор нагрузки каждую минуту\n[Timer]\nOnCalendar=*-*-* *:*:00\n[Install]\nWantedBy=timers.target\n' | put /etc/systemd/system/vpnkit-load.timer 644
+[ -e /etc/systemd/system/timers.target.wants/vpnkit-load.timer ] || echo vpnkit-load.timer >> "$VK_RUN/created.list"
 systemctl daemon-reload
-systemctl enable -q --now vpnkit-watch.timer
+systemctl enable -q --now vpnkit-watch.timer vpnkit-load.timer

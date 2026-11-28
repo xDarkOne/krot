@@ -4,15 +4,18 @@
 Токен и получатели — те же, что у оповещений мониторинга (/etc/vpnkit/alert.env: TG_TOKEN, TG_CHATS).
 Отвечает только тем, чьи chat id перечислены в TG_CHATS. Клиентами подписки управляет через
 vpnkit-gen.py (реестр /etc/vpnkit/users.json, тот же, что у команд пульта `krot clients sub …`).
-Профили AmneziaWG заводятся из пульта: ключи клиентов хранятся только у вас на компьютере.
+При наличии client-awg бот также может выпускать комбинированные подписки с локальным профилем AWG.
 """
 import datetime
 import glob
+import hashlib
 import io
 import json
 import os
 import re
 import shutil
+import shlex
+import ssl
 import sqlite3
 import subprocess
 import time
@@ -28,6 +31,12 @@ from PIL import Image, ImageDraw, ImageFont
 ENV = "/etc/vpnkit/alert.env"
 GEN = "/usr/local/sbin/vpnkit-gen.py"
 STATS_DB = "/var/lib/vpnkit/stats.db"
+AIVPN = "/usr/local/bin/aivpn-server"
+AIVPN_CONFIG = "/etc/aivpn/server.json"
+CSQTT_ENV = "/etc/csqtt/csqtt.env"
+CSQTT_UNIT = "/etc/systemd/system/csqtt.service"
+CSQTT_CERT = "/etc/csqtt/web_cert.pem"
+AIVPN_ID = re.compile(r"[a-f0-9]{16}")
 FONT_DIR = "/usr/share/fonts/truetype/dejavu"
 NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
 UNITS = ["xray.service", "sing-box.service", "nginx.service", "dnsmasq.service", "warp-ru.service",
@@ -53,10 +62,11 @@ HEALTH = {
 
 def load_env():
     cfg = {}
-    for line in open(ENV):
-        k, _, v = line.strip().partition("=")
-        if k:
-            cfg[k] = v.strip().strip('"')
+    with open(ENV) as stream:
+        for line in stream:
+            k, _, v = line.strip().partition("=")
+            if k:
+                cfg[k] = v.strip().strip('"')
     return cfg["TG_TOKEN"], {int(x) for x in cfg["TG_CHATS"].split()}
 
 
@@ -348,6 +358,8 @@ def card_text(name):
                   "", "Подписка без AWG:", c["compat_url"]]
     elif c.get("sub_url"):
         lines += ["", "Подписка (Happ, v2rayNG, Hiddify):", c["sub_url"]]
+    if c.get("amnezia_url"):
+        lines += ["", "Профиль AmneziaVPN:", c["amnezia_url"]]
     if c.get("incy_url"):
         lines += ["", "Открыть в INCY:", c["incy_url"]]
     for k, v in (c.get("routing") or {}).items():
@@ -370,6 +382,8 @@ def menu(section=None, days=7):
                 [button("↻ Обновить", f"st:{days}"), button("Профили AWG", f"sd:{days}")]]
     elif section == "status":
         rows = [[button("↻ Обновить", "status"), button("Подробности", "status:details")]]
+        if os.access("/usr/local/sbin/vpnkit-versions", os.X_OK):
+            rows.append([button("Версии компонентов", "status:versions")])
     return {"inline_keyboard": rows + [nav]}
 
 
@@ -377,7 +391,11 @@ def clients_view():
     names, peers = sub_names(), awg_peers()
     rows = [[{"text": n, "callback_data": f"c:{n}"}] for n in names]
     rows.append([button("➕ Новый клиент подписки", "add", "success")])
-    text = f"Клиенты подписки: {len(names)}\nПрофили AmneziaWG: {len(peers)} (заводятся из пульта: krot clients add)"
+    if os.path.isfile(AIVPN_CONFIG) and os.access(AIVPN, os.X_OK):
+        rows.append([button("AIVPN", "ai:menu")])
+    if os.path.isfile(CSQTT_ENV) and os.path.isfile(CSQTT_UNIT):
+        rows.append([button("CSQTT", "cs:menu")])
+    text = f"Клиенты подписки: {len(names)}\nПрофили AmneziaWG: {len(peers)}"
     if peers:
         text += "\n" + ", ".join(sorted(peers))
     return text, {"inline_keyboard": rows + menu("clients")["inline_keyboard"]}
@@ -450,6 +468,142 @@ def show_status(chat, message=None, details=False):
     send_dashboard(chat, png, caption, keyboard, message)
 
 
+def aivpn_command(action, value=None):
+    if action not in ("list-clients", "add-client", "show-client", "remove-client"):
+        raise ValueError("action")
+    if not os.path.isfile(AIVPN_CONFIG) or not os.access(AIVPN, os.X_OK):
+        return 1, "AIVPN не установлен."
+    if action == "add-client" and (not isinstance(value, str) or not NAME_RE.fullmatch(value)):
+        return 1, "Неверное имя клиента."
+    if action in ("show-client", "remove-client") and (not isinstance(value, str) or not AIVPN_ID.fullmatch(value)):
+        return 1, "Неверный ID клиента."
+    cmd = [AIVPN, "--config", AIVPN_CONFIG, "--" + action]
+    if value is not None:
+        cmd.append(value)
+    return run(cmd, timeout=30)
+
+
+def aivpn_menu():
+    return {"inline_keyboard": [[button("Список", "ai:list"), button("Создать", "ai:add")],
+                                [button("Показать ключ", "ai:show"), button("Отозвать", "ai:remove")],
+                                [button("← Клиенты", "clients")]]}
+
+
+def aivpn_result(chat, action, value=None):
+    rc, out = aivpn_command(action, value)
+    if rc:
+        send(chat, "Команда AIVPN не выполнена. Проверьте наличие клиента и состояние модуля.", aivpn_menu())
+    elif action in ("add-client", "show-client"):
+        key = next((line.strip() for line in out.splitlines() if line.strip().startswith("aivpn://")), None)
+        if key:
+            send(chat, f"AIVPN · {value}\n{key}", aivpn_menu())
+        else:
+            send(chat, "Команда выполнена, но ссылка не получена. Проверьте настройки AIVPN; клиент мог быть создан.", aivpn_menu())
+    elif action == "list-clients":
+        send(chat, (out[:3500] + "\nСписок сокращён." if len(out) > 3500 else out) or "Клиентов нет.", aivpn_menu())
+    else:
+        send(chat, "Клиент AIVPN отозван.", aivpn_menu())
+
+
+def csqtt_config():
+    with open(CSQTT_ENV) as file:
+        entries = dict(line.strip().split("=", 1) for line in file if line.startswith("CSQTT_MAIN_PASSWORD="))
+    key = entries["CSQTT_MAIN_PASSWORD"].strip().strip("\"'")
+    with open(CSQTT_UNIT) as file:
+        lines = [line.strip()[len("ExecStart="):] for line in file if line.startswith("ExecStart=")]
+    if len(lines) != 1:
+        raise ValueError("unit")
+    args = shlex.split(lines[0])
+    if not args or args[0] != "/usr/local/bin/csqtt" or args.count("--web-port") != 1:
+        raise ValueError("unit")
+    port = int(args[args.index("--web-port") + 1])
+    if not key or not 1 <= port <= 65535:
+        raise ValueError("config")
+    return key, port
+
+
+def csqtt_call(method, path, body=None):
+    key, port = csqtt_config()
+    request = urllib.request.Request(f"https://127.0.0.1:{port}" + path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"X-API-Key": key, "Content-Type": "application/json"})
+    context = ssl.create_default_context(cafile=CSQTT_CERT)
+    with urllib.request.urlopen(request, timeout=15, context=context) as response:
+        if response.headers.get("X-CSQTT-Reload-Error"):
+            raise ValueError("reload")
+        raw = response.read()
+        return json.loads(raw) if raw else {}
+
+
+def csqtt_clients():
+    key, _ = csqtt_config()
+    data = csqtt_call("GET", "/api/clients")
+    if not isinstance(data, list):
+        raise ValueError("clients")
+    return [c for c in data if isinstance(c, dict) and isinstance(c.get("password"), str)
+            and c["password"] and c["password"] != key and c.get("name") != "Владелец"]
+
+
+def csqtt_id(client):
+    return hashlib.sha256(client["password"].encode()).hexdigest()[:20]
+
+
+def csqtt_menu():
+    return {"inline_keyboard": [[button("Список клиентов", "cs:list"), button("Создать", "cs:add")],
+                                [button("← Клиенты", "clients")]]}
+
+
+def csqtt_view(chat, ident):
+    matches = [c for c in csqtt_clients() if csqtt_id(c) == ident]
+    if len(matches) != 1:
+        raise ValueError("client")
+    c = matches[0]
+    link = c.get("link") or "Ссылка недоступна"
+    send(chat, f"CSQTT · {c.get('name', '')}\n{link}", {"inline_keyboard": [
+        [button("Отключить" if c.get("active") else "Включить", f"cs:toggle:{ident}"),
+         button("Сбросить привязку", f"cs:unbind:{ident}")],
+        [button("Удалить", f"cs:delete:{ident}", "danger"), button("← CSQTT", "cs:menu")]]})
+
+
+def csqtt_action(chat, data):
+    try:
+        if data == "cs:menu":
+            send(chat, "Клиенты CSQTT", csqtt_menu())
+        elif data == "cs:list":
+            clients = csqtt_clients()
+            rows = [[button(str(c.get("name") or "Без имени")[:40], "cs:view:" + csqtt_id(c))]
+                    for c in clients[:50]]
+            send(chat, "Клиенты CSQTT" + (" (показаны первые 50)" if len(clients) > 50 else ""),
+                 {"inline_keyboard": rows + csqtt_menu()["inline_keyboard"]})
+        elif data == "cs:add":
+            send(chat, "Имя нового клиента CSQTT:", {"force_reply": True})
+        else:
+            parts = data.split(":")
+            if len(parts) != 3 or not re.fullmatch(r"[a-f0-9]{20}", parts[2]):
+                raise ValueError("action")
+            action, ident = parts[1:]
+            if action == "view":
+                csqtt_view(chat, ident)
+            elif action == "delete":
+                send(chat, "Удалить клиента CSQTT?", {"inline_keyboard": [[
+                    button("Да, удалить", f"cs:confirm:{ident}", "danger"), button("Отмена", f"cs:view:{ident}")]]})
+            elif action in ("toggle", "unbind", "confirm"):
+                matches = [c for c in csqtt_clients() if csqtt_id(c) == ident]
+                if len(matches) != 1:
+                    raise ValueError("client")
+                client_ref = urllib.parse.quote(matches[0]["password"], safe="")
+                suffix = "" if action == "confirm" else "/" + action
+                csqtt_call("DELETE" if action == "confirm" else "POST", "/api/clients/" + client_ref + suffix)
+                if action == "confirm":
+                    send(chat, "Клиент CSQTT удалён.", csqtt_menu())
+                else:
+                    csqtt_view(chat, ident)
+            else:
+                raise ValueError("action")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, urllib.error.URLError):
+        send(chat, "Результат команды CSQTT не подтверждён. Проверьте состояние модуля и список клиентов.", csqtt_menu())
+
+
 def on_callback(cb):
     chat = cb["message"]["chat"]["id"]
     data = cb["data"]
@@ -460,6 +614,9 @@ def on_callback(cb):
         show_status(chat, cb["message"])
     elif data == "status:details":
         show_status(chat, details=True)
+    elif data == "status:versions":
+        rc, out = run(["/usr/local/sbin/vpnkit-versions"])
+        send(chat, out[:3800] if rc == 0 and out else "Не удалось получить версии компонентов.", menu("status"))
     elif data == "clients":
         send(chat, *clients_view())
     elif data in {f"st:{period}" for period in PERIODS}:
@@ -467,13 +624,88 @@ def on_callback(cb):
     elif data in {f"sd:{period}" for period in PERIODS}:
         days = int(data[3:])
         send(chat, stats_text(days), menu("traffic", days))
+    elif data.startswith("cs:"):
+        if chat <= 0 or cb["from"]["id"] != chat:
+            send(chat, "Управление CSQTT доступно в личном чате.")
+            return
+        csqtt_action(chat, data)
+    elif data.startswith("ai:"):
+        if chat <= 0 or cb["from"]["id"] != chat:
+            send(chat, "Управление AIVPN доступно в личном чате.")
+            return
+        if data == "ai:menu":
+            send(chat, "Клиенты AIVPN. Для просмотра и отзыва используйте ID из списка.", aivpn_menu())
+        elif data == "ai:list":
+            aivpn_result(chat, "list-clients")
+        elif data in ("ai:add", "ai:show", "ai:remove"):
+            prompts = {"ai:add": "Имя нового клиента AIVPN:", "ai:show": "ID клиента AIVPN для показа:",
+                       "ai:remove": "ID клиента AIVPN для отзыва:"}
+            send(chat, prompts[data], {"force_reply": True})
+        elif data.startswith("ai:confirm:"):
+            aivpn_result(chat, "remove-client", data[len("ai:confirm:"):])
     elif data == "add":
-        send(chat, "Имя нового клиента (латиница, цифры, . _ -):", {"force_reply": True})
+        if os.path.isfile("/etc/vpnkit/client-awg.env"):
+            send(chat, "Какую подписку создать?", {"inline_keyboard": [
+                [button("Подписка", "add:standard"), button("Подписка + AWG", "add:awg")],
+                [button("Отмена", "clients")]]})
+        else:
+            send(chat, "Имя нового клиента (латиница, цифры, . _ -):", {"force_reply": True})
+    elif data in ("add:standard", "add:awg"):
+        if data == "add:awg" and not os.path.isfile("/etc/vpnkit/client-awg.env"):
+            send(chat, "Модуль клиентского AWG не установлен.", menu("clients"))
+            return
+        prompt = "Имя нового клиента с AWG" if data == "add:awg" else "Имя нового клиента"
+        send(chat, prompt + " (латиница, цифры, . _ -):", {"force_reply": True})
     elif data.startswith("c:"):
         name = data[2:]
         text, _ = card_text(name)
-        send(chat, text, {"inline_keyboard": [[button("🗑 Удалить", f"d:{name}", "danger"),
-                                               button("← Клиенты", "clients")]]})
+        rows = [[button("🗑 Удалить", f"d:{name}", "danger"), button("← Клиенты", "clients")]]
+        if os.path.isfile("/etc/vpnkit/mtproxy.env"):
+            rows.insert(0, [button("Прокси Telegram", f"tg:{name}")])
+        send(chat, text, {"inline_keyboard": rows})
+    elif data.startswith("tg:"):
+        if chat <= 0 or cb["from"]["id"] != chat:
+            send(chat, "Управление прокси доступно в личном чате.")
+            return
+        name = data[3:]
+        if not NAME_RE.fullmatch(name):
+            return
+        rc, out = run([GEN, "tg-show", name])
+        if rc:
+            send(chat, f"Прокси для {name} не найден или модуль недоступен.", {"inline_keyboard": [
+                [button("Создать прокси", f"ta:{name}"), button("← Клиент", f"c:{name}")]]})
+        else:
+            try:
+                link = json.loads(out)["https"]
+            except (ValueError, KeyError, TypeError):
+                send(chat, "Не удалось прочитать ссылку прокси.", menu("clients"))
+                return
+            send(chat, f"Прокси Telegram · {name}\n{link}", {"inline_keyboard": [
+                [button("Удалить прокси", f"td:{name}", "danger"), button("← Клиент", f"c:{name}")]]})
+    elif data.startswith(("ta:", "td:", "tD:")):
+        if chat <= 0 or cb["from"]["id"] != chat:
+            send(chat, "Управление прокси доступно в личном чате.")
+            return
+        name = data[3:]
+        if not NAME_RE.fullmatch(name) or not os.path.isfile("/etc/vpnkit/mtproxy.env"):
+            send(chat, "Неверное имя или модуль прокси недоступен.", menu("clients"))
+            return
+        if data.startswith("td:"):
+            send(chat, f"Удалить прокси Telegram для {name}?", {"inline_keyboard": [[
+                button("Да, удалить", f"tD:{name}", "danger"), button("Отмена", f"tg:{name}")]]})
+            return
+        rc, out = run([GEN, "tg-add" if data.startswith("ta:") else "tg-del", name], timeout=120)
+        if rc:
+            send(chat, "Команда прокси не выполнена. Проверьте состояние модуля и имя клиента.", menu("clients"))
+        elif data.startswith("ta:"):
+            try:
+                link = json.loads(out)["https"]
+            except (ValueError, KeyError, TypeError):
+                send(chat, "Прокси создан, но ссылка не получена. Откройте его карточку.", menu("clients"))
+                return
+            send(chat, f"Прокси Telegram · {name}\n{link}", menu("clients"))
+        else:
+            send(chat, "Прокси Telegram удалён.", menu("clients"))
     elif data.startswith("d:"):
         name = data[2:]
         send(chat, f"Удалить клиента {name}? Его подписка перестанет работать.",
@@ -488,11 +720,39 @@ def on_message(m):
     chat = m["chat"]["id"]
     text = (m.get("text") or "").strip()
     reply = (m.get("reply_to_message") or {}).get("text", "")
-    if reply.startswith("Имя нового клиента"):
+    if reply == "Имя нового клиента CSQTT:":
+        if chat <= 0 or m.get("from", {}).get("id") != chat:
+            return
+        if not NAME_RE.fullmatch(text):
+            send(chat, "Имя: латиница, цифры, . _ -, до 32 знаков.", csqtt_menu())
+            return
+        try:
+            result = csqtt_call("POST", "/api/clients", {"name": text, "days": 0, "hash": "", "workers": 0})
+            link = result.get("link")
+            if result.get("reload_error") or not link:
+                send(chat, "Клиент мог быть создан, но выдача не подтверждена. Проверьте список CSQTT.", csqtt_menu())
+            else:
+                send(chat, f"CSQTT · {text}\n{link}", csqtt_menu())
+        except (OSError, ValueError, KeyError, TypeError, IndexError, urllib.error.URLError):
+            send(chat, "Создание CSQTT не подтверждено. Проверьте список клиентов и состояние модуля.", csqtt_menu())
+    elif reply in ("Имя нового клиента AIVPN:", "ID клиента AIVPN для показа:", "ID клиента AIVPN для отзыва:"):
+        if chat <= 0 or m.get("from", {}).get("id") != chat:
+            return
+        if reply == "Имя нового клиента AIVPN:":
+            aivpn_result(chat, "add-client", text)
+        elif not AIVPN_ID.fullmatch(text):
+            send(chat, "Укажите ID из списка: 16 строчных шестнадцатеричных символов.", aivpn_menu())
+        elif reply == "ID клиента AIVPN для показа:":
+            aivpn_result(chat, "show-client", text)
+        else:
+            send(chat, f"Отозвать клиента AIVPN {text}?", {"inline_keyboard": [[
+                button("Да, отозвать", f"ai:confirm:{text}", "danger"), button("Отмена", "ai:menu")]]})
+    elif reply.startswith("Имя нового клиента"):
         if not NAME_RE.match(text):
             send(chat, "Имя: латиница, цифры, . _ -, до 32 знаков.", menu())
             return
-        rc, out = run([GEN, "add", text], timeout=120)
+        action = "add-local-awg" if reply.startswith("Имя нового клиента с AWG (") else "add"
+        rc, out = run([GEN, action, text], timeout=150)
         if rc:
             send(chat, out, menu())
         else:
@@ -527,12 +787,17 @@ def main():
             offset = u["update_id"] + 1
             try:
                 cb, m = u.get("callback_query"), u.get("message")
-                if cb and cb["from"]["id"] in ADMINS:
+                if cb and private_admin(cb.get("message", {}), cb.get("from", {})):
                     on_callback(cb)
-                elif m and m["chat"]["id"] in ADMINS:
+                elif m and private_admin(m, m.get("from", {})):
                     on_message(m)
             except Exception as e:
-                print("ошибка обработки:", e, flush=True)
+                print("ошибка обработки:", type(e).__name__, flush=True)
+
+
+def private_admin(message, sender):
+    chat = message.get("chat", {})
+    return chat.get("type") == "private" and chat.get("id") == sender.get("id") and sender.get("id") in ADMINS
 
 
 if __name__ == "__main__":

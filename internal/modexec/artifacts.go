@@ -28,7 +28,7 @@ func artifacts(ctx context.Context, cl *remote.Client, module string, params map
 	if module == "aivpn" || module == "csqtt" {
 		return extraTransportArtifact(ctx, cl, module)
 	}
-	if module != "cascade-awg0" || params["REALITY_NAME"] == "" {
+	if module != "cascade-awg0" || (params["REALITY_NAME"] == "" && params["CASCADE_TLS_NAME"] == "") {
 		return nil, nil
 	}
 	r, err := cl.Run(ctx, `dpkg --print-architecture

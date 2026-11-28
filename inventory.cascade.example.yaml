@@ -5,7 +5,7 @@
 #
 # Особенности этого профиля (best practices):
 #   - XHTTP работает на стандартном TCP/443 (через nginx SNI stream, порт 4443 не торчит наружу);
-#   - каскад awg0 и клиентский вход awg2 используют AmneziaWG 3.1 на случайных высоких UDP-портах;
+#   - каскад awg0 использует случайный высокий UDP-порт, клиентские входы — порты 51822 и 51820;
 #   - Hysteria2 (sing-box 1.14.6) на UDP/443, MTProxyL (v1.8.7 / telemt 3.5.17) на TCP/443 + WEB Proxy;
 #   - Cloudflare DNS создаётся с TTL 60с для быстрого переезда при блокировке IP;
 #   - включены conntrack 65536, увеличенные UDP-буферы, panic=10, бэкапы + vpnkit-restore.sh и relocate + vpnkit-dns.
@@ -27,15 +27,17 @@ nodes:
         # xhttp_port: 443                # по умолчанию 443 (можно сменить на 4443 при необходимости)
       subscriptions: {sub_name: ru.example.org}
       mtproxy: {mask_name: ru.example.org, web_name: web.example.org}
-      # Рекомендуемые дополнения (раскомментируйте нужное):
-      # vpn-bot: {enabled: true}         # Telegram-бот управления (токен задаётся через krot alerts set)
-      # vpn-panel: {enabled: true}       # веб-панель статистики и клиентов
-      # hysteria2: {per_client: true}    # учёт трафика Hysteria2 по каждому клиенту
-      # aivpn: {enabled: true}           # дополнительный транспорт AIVPN
-      # csqtt: {enabled: true}           # дополнительный транспорт CSQTT
-      # exit-socks: {enabled: true}
-      # Устаревшие/опциональные профили (обычно не требуются для новой установки):
-      # client-awg-legacy: {enabled: true}
+      # Переносимый профиль: два входа AmneziaWG, дополнительные транспорты и управление.
+      client-awg: {port: 51822}
+      client-awg-legacy: {enabled: true, port: 51820}
+      hysteria2: {per_client: true}
+      aivpn: {enabled: true}
+      csqtt: {enabled: true}
+      vpn-bot: {enabled: true}         # токен и ID администратора задаются через krot alerts set
+      vpn-panel: {enabled: true}
+      xray:
+        socks_exit_domains: [gemini.google.com, aistudio.google.com, generativelanguage.googleapis.com, notebooklm.google.com, gemini.gstatic.com]
+      # Дополнительные профили включаются по желанию:
       # client-wireguard: {enabled: true}
       # vk-turn-proxy: {enabled: true}
 
@@ -50,6 +52,8 @@ nodes:
       cascade-awg0:
         # port: 43819                    # по умолчанию генерируется случайный UDP-порт 20000–60000 (не 51820)
         # exit_ipv6: "2001:db8::20"      # глобальный IPv6 выхода для резервного пути awg0 (опционально)
+        reserve_transport: xhttp         # TCP-резерв через имя витрины выхода
         reality_server_name: ""          # имя доступного с exit внешнего TLS 1.3 / HTTP/2 сайта для TCP-резерва sbtun
         reality_port: 24443              # TCP-порт резерва (отдельно от веб-витрины на 443)
       nginx-tls: {names: [en.example.org]}   # витрина выхода
+      exit-socks: {enabled: true}

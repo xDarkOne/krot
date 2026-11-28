@@ -185,6 +185,11 @@ func Plan(inv *inventory.Inventory, installed map[string][]string) ([]Step, erro
 		return nil, err
 	}
 	topo := inv.Topo()
+	if exit := byRole["exit"]; exit != nil {
+		if err := modexec.ValidateCascadeReserve(exit); err != nil {
+			return nil, err
+		}
+	}
 	sel := map[string]map[string]Choice{}
 	for r, n := range byRole {
 		sel[r] = Select(topo, n)
@@ -201,6 +206,27 @@ func Plan(inv *inventory.Inventory, installed map[string][]string) ([]Step, erro
 				}
 			}
 			out = append(out, s)
+		}
+	}
+	// XHTTP terminates TLS at the exit vhost. Install that vhost before checking
+	// the cascade, keeping the established order for other transport choices.
+	if exit := byRole["exit"]; exit != nil && exit.Modules["cascade-awg0"]["reserve_transport"] == "xhttp" {
+		start := -1
+		for i, step := range out {
+			if step.Role != "exit" {
+				continue
+			}
+			if step.Module == "cascade-awg0" {
+				start = i
+			}
+			if step.Module == "nginx-tls" && start >= 0 {
+				if step.Skip {
+					return nil, fmt.Errorf("для XHTTP-резерва включите nginx-tls и укажите домен выхода")
+				}
+				copy(out[start+1:i+1], out[start:i])
+				out[start] = step
+				break
+			}
 		}
 	}
 	return out, nil

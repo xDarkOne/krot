@@ -142,9 +142,6 @@ func (w WSetup) build() (*inventory.Inventory, error) {
 		}
 		if len(settings) > 0 {
 			exit.Modules["cascade-awg0"] = settings
-			if err := modexec.ValidateCascadeReserve(exit); err != nil {
-				return nil, err
-			}
 		}
 		if w.Exit.Via != "" { // выход отсюда не виден — ходим через вход
 			e := inv.Nodes[w.Entry.Name]
@@ -188,10 +185,15 @@ func (w WSetup) build() (*inventory.Inventory, error) {
 		}
 	}
 	if w.Portable && topo == "cascade" {
-		if w.WebName == "" {
-			return nil, fmt.Errorf("для полного каскада укажите DNS-имя WEB Proxy")
+		if w.Domain == "" || w.TunnelName == "" || w.SubName == "" || w.WebName == "" || w.ExitName == "" {
+			return nil, fmt.Errorf("для полного каскада укажите домен и имена туннелей, подписок, WEB Proxy и выхода")
 		}
 		inv.ApplyPortableCascade()
+	}
+	if topo == "cascade" {
+		if err := modexec.ValidateCascadeReserve(inv.Nodes[w.Exit.Name]); err != nil {
+			return nil, err
+		}
 	}
 	return inv, nil
 }
@@ -203,6 +205,7 @@ func (a *App) WCreate(w WSetup) (State, error) {
 		return State{}, err
 	}
 	token := strings.TrimSpace(w.TelegramToken)
+	mtToken := strings.TrimSpace(w.MTProxyToken)
 	entry := inv.Nodes[w.Entry.Name]
 	selected := wizard.Select(inv.Topo(), entry)
 	var admins []string
@@ -210,21 +213,22 @@ func (a *App) WCreate(w WSetup) (State, error) {
 		if !alerts.ValidToken(token) {
 			return State{}, fmt.Errorf("укажите токен Telegram-бота от BotFather")
 		}
+	}
+	if token != "" || selected["vpn-bot"].On || selected["vpn-panel"].On || mtToken != "" {
 		admins, err = alerts.ParseChats(w.TelegramAdmins)
 		if err != nil {
 			return State{}, err
 		}
 	}
-	if selected["vpn-panel"].On {
+	if selected["vpn-bot"].On || selected["vpn-panel"].On {
 		hasPrivate := false
 		for _, id := range admins {
 			hasPrivate = hasPrivate || (!strings.HasPrefix(id, "-") && strings.Trim(id, "0") != "")
 		}
 		if !hasPrivate {
-			return State{}, fmt.Errorf("панели нужен личный Telegram ID администратора")
+			return State{}, fmt.Errorf("для управления VPN нужен личный Telegram ID администратора")
 		}
 	}
-	mtToken := strings.TrimSpace(w.MTProxyToken)
 	if mtToken != "" {
 		if !alerts.ValidToken(mtToken) || mtToken == token {
 			return State{}, fmt.Errorf("для MTProxyL нужен отдельный корректный токен Telegram")

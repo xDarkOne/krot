@@ -58,7 +58,7 @@ steps:
   uninstall: agent/backup/uninstall.sh
 catalog:
   group: base
-  order: 110
+  order: 150
   default: true
   place:
     cascade:

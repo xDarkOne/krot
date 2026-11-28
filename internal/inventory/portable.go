@@ -1,8 +1,10 @@
 package inventory
 
+import "strings"
+
 // PortableOptionalModules are the additional modules selected by the portable cascade preset.
 var PortableOptionalModules = []string{
-	"client-awg-legacy", "client-wireguard", "aivpn", "csqtt", "vk-turn-proxy",
+	"client-awg-legacy", "aivpn", "csqtt",
 	"exit-socks", "vpn-bot", "vpn-panel",
 }
 
@@ -19,7 +21,6 @@ func (inv *Inventory) ApplyPortableCascade() {
 		case "entry":
 			n.defaults("client-awg", map[string]any{"port": 51822})
 			n.defaults("client-awg-legacy", map[string]any{"enabled": true, "port": 51820})
-			n.defaults("client-wireguard", map[string]any{"enabled": true, "port": 51821})
 			n.defaults("hysteria2", map[string]any{"per_client": true})
 			if useExitSocks {
 				n.defaults("xray", map[string]any{"socks_exit_domains": []any{
@@ -27,10 +28,19 @@ func (inv *Inventory) ApplyPortableCascade() {
 					"notebooklm.google.com", "gemini.gstatic.com",
 				}})
 			}
-			for _, m := range []string{"aivpn", "csqtt", "vk-turn-proxy", "vpn-bot", "vpn-panel"} {
+			for _, m := range []string{"aivpn", "csqtt", "vpn-bot", "vpn-panel"} {
 				n.defaults(m, map[string]any{"enabled": true})
 			}
 		case "exit":
+			if hasExitName(n) {
+				reserve := n.Modules["cascade-awg0"]
+				if _, set := reserve["reserve_transport"]; !set {
+					reality, _ := reserve["reality_server_name"].(string)
+					if strings.TrimSpace(reality) == "" {
+						n.defaults("cascade-awg0", map[string]any{"reserve_transport": "xhttp"})
+					}
+				}
+			}
 			n.defaults("exit-socks", map[string]any{"enabled": true})
 		}
 	}
@@ -48,4 +58,22 @@ func (n *Node) defaults(module string, values map[string]any) {
 			n.Modules[module][key] = value
 		}
 	}
+}
+
+func hasExitName(n *Node) bool {
+	switch names := n.Modules["nginx-tls"]["names"].(type) {
+	case []any:
+		for _, name := range names {
+			if value, ok := name.(string); ok && strings.TrimSpace(value) != "" {
+				return true
+			}
+		}
+	case []string:
+		for _, name := range names {
+			if strings.TrimSpace(name) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }

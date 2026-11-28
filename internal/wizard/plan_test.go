@@ -84,7 +84,7 @@ func TestPlanSolo(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := strings.Join(todo(p), " ")
-	want := "s:base-host s:amneziawg s:client-awg s:nginx-tls s:xray s:hysteria2 s:subscriptions s:mtproxy s:traffic-guard s:backup s:relocate s:monitoring"
+	want := "s:base-host s:amneziawg s:client-awg s:nginx-tls s:xray s:hysteria2 s:subscriptions s:mtproxy s:traffic-guard s:relocate s:monitoring s:backup"
 	if got != want {
 		t.Fatalf("solo:\n got %s\nwant %s", got, want)
 	}
@@ -217,12 +217,14 @@ func TestPortableCascadePlan(t *testing.T) {
 	}
 	active := todo(steps)
 	requiredOrder := [][2]string{
+		{"x:nginx-tls", "x:cascade-awg0"},
 		{"x:cascade-awg0", "x:exit-socks"},
-		{"e:client-wireguard", "e:vk-turn-proxy"},
+		{"e:client-awg", "e:client-awg-legacy"},
 		{"e:split-routing", "e:csqtt"},
 		{"e:split-routing", "e:aivpn"},
 		{"e:hysteria2", "e:subscriptions"},
 		{"e:vpn-bot", "e:vpn-panel"},
+		{"e:vpn-panel", "e:backup"},
 	}
 	for _, pair := range requiredOrder {
 		before, after := -1, -1
@@ -238,7 +240,36 @@ func TestPortableCascadePlan(t *testing.T) {
 			t.Fatalf("invalid order %v in %v", pair, active)
 		}
 	}
+	for _, module := range []string{"client-wireguard", "vk-turn-proxy"} {
+		if on, _ := reason(steps, "e", module); on {
+			t.Errorf("optional module %s must be off", module)
+		}
+	}
 	if topology.Nodes["e"].Modules["hysteria2"]["per_client"] != true {
 		t.Fatal("portable preset must use per-account Hysteria2")
+	}
+}
+
+func TestCascadeExamplePlan(t *testing.T) {
+	inv, err := inventory.Load("../../inventory.cascade.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	steps, err := Plan(inv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		node, module string
+		on           bool
+	}{
+		{"ru", "client-awg", true}, {"ru", "client-awg-legacy", true}, {"ru", "aivpn", true}, {"ru", "csqtt", true}, {"ru", "hysteria2", true}, {"ru", "vpn-bot", true}, {"ru", "vpn-panel", true}, {"eu", "exit-socks", true}, {"ru", "client-wireguard", false}, {"ru", "vk-turn-proxy", false},
+	} {
+		if on, why := reason(steps, tc.node, tc.module); on != tc.on {
+			t.Errorf("%s/%s = %v (%s)", tc.node, tc.module, on, why)
+		}
+	}
+	if inv.Nodes["eu"].Modules["cascade-awg0"]["reserve_transport"] != "xhttp" || inv.Nodes["ru"].Modules["hysteria2"]["per_client"] != true {
+		t.Fatal("missing portable defaults")
 	}
 }

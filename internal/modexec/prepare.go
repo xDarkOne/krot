@@ -59,7 +59,7 @@ func Prepare(inv *inventory.Inventory, n *inventory.Node, module string, sec *se
 	case "mtproxy":
 		return prepareMTProxy(n, p, sec)
 	case "backup":
-		return prepareBackup(n, p)
+		return prepareBackup(inv, n, p, sec)
 	case "relocate":
 		return prepareRelocate(inv, n, p)
 	case "traffic-guard":
@@ -108,6 +108,26 @@ func ensure(sec *secrets.Store, key string, gen func() (string, error), changed 
 	return v, nil
 }
 
+func cascadeAddresses(exit *inventory.Node) (string, string, string, int, error) {
+	cfg := exit.Modules["cascade-awg0"]
+	tunNet := "10.100.0.0/30"
+	if v, ok := cfg["tunnel_net"]; ok {
+		tunNet = fmt.Sprint(v)
+	}
+	ip, ipnet, err := net.ParseCIDR(tunNet)
+	if err != nil || ip.To4() == nil {
+		return "", "", "", 0, fmt.Errorf("tunnel_net %q: нужна IPv4-сеть", tunNet)
+	}
+	base := ipnet.IP.To4()
+	exitIP := net.IPv4(base[0], base[1], base[2], base[3]+1).String()
+	entryIP := net.IPv4(base[0], base[1], base[2], base[3]+2).String()
+	ones, _ := ipnet.Mask.Size()
+	if ones > 30 {
+		return "", "", "", 0, fmt.Errorf("tunnel_net %q: нужны два адреса узлов", tunNet)
+	}
+	return exitIP, entryIP, tunNet, ones, nil
+}
+
 func prepareCascade(inv *inventory.Inventory, n *inventory.Node, p map[string]string, sec *secrets.Store) (map[string]string, error) {
 	entry, exit, err := pair(inv)
 	if err != nil {
@@ -117,20 +137,9 @@ func prepareCascade(inv *inventory.Inventory, n *inventory.Node, p map[string]st
 		return nil, fmt.Errorf("cascade-awg0 ставится только на entry и exit")
 	}
 	cfg := exit.Modules["cascade-awg0"]
-	tunNet := "10.100.0.0/30"
-	if v, ok := cfg["tunnel_net"]; ok {
-		tunNet = fmt.Sprint(v)
-	}
-	ip, ipnet, err := net.ParseCIDR(tunNet)
-	if err != nil || ip.To4() == nil {
-		return nil, fmt.Errorf("tunnel_net %q: нужна IPv4-сеть", tunNet)
-	}
-	base := ipnet.IP.To4()
-	exitIP := net.IPv4(base[0], base[1], base[2], base[3]+1).String()
-	entryIP := net.IPv4(base[0], base[1], base[2], base[3]+2).String()
-	ones, _ := ipnet.Mask.Size()
-	if ones > 30 {
-		return nil, fmt.Errorf("tunnel_net %q: нужны два адреса узлов", tunNet)
+	exitIP, entryIP, tunNet, ones, err := cascadeAddresses(exit)
+	if err != nil {
+		return nil, err
 	}
 
 	ns := exit.Name + "/cascade-awg0/"
@@ -229,7 +238,7 @@ func prepareCascade(inv *inventory.Inventory, n *inventory.Node, p map[string]st
 }
 
 // SecretParams — какие параметры не печатать в плане и журналах.
-var SecretParams = map[string]bool{"PRIVATE": true, "PRIV": true, "PSK": true, "HPK": true, "TG_TOKEN": true, "REALITY_PRIVATE": true, "REALITY_UUID": true, "REALITY_SHORT_ID": true, "CSQTT_PASSWORD": true, "CSQTT_ADMIN_PASSWORD": true, "WRAP_KEY": true, "SOCKS_PASSWORD": true, "TGBOT_TOKEN": true}
+var SecretParams = map[string]bool{"PRIVATE": true, "PRIV": true, "PSK": true, "HPK": true, "TG_TOKEN": true, "REALITY_PRIVATE": true, "REALITY_UUID": true, "REALITY_SHORT_ID": true, "CASCADE_UUID": true, "MIRROR_KEY": true, "CSQTT_PASSWORD": true, "CSQTT_ADMIN_PASSWORD": true, "WRAP_KEY": true, "SOCKS_PASSWORD": true, "TGBOT_TOKEN": true}
 
 // randInt — криптостойкое случайное число в [0, n).
 func randInt(n int64) int64 {
@@ -326,7 +335,7 @@ func prepareClientAWG(n *inventory.Node, module string, p map[string]string, sec
 }
 
 // prepareBackup — копии шифруются на открытый ключ пульта: расшифровать их может только пульт.
-func prepareBackup(n *inventory.Node, p map[string]string) (map[string]string, error) {
+func prepareBackup(inv *inventory.Inventory, n *inventory.Node, p map[string]string, sec *secrets.Store) (map[string]string, error) {
 	id, err := secrets.LoadKey()
 	if err != nil {
 		return nil, err
@@ -340,6 +349,37 @@ func prepareBackup(n *inventory.Node, p map[string]string) (map[string]string, e
 		p["TIME"] = map[string]string{"exit": "04:00"}[n.Role]
 		if p["TIME"] == "" {
 			p["TIME"] = "04:30"
+		}
+	}
+	if inv.Topo() == "cascade" {
+		entry, exit, err := pair(inv)
+		if err != nil {
+			return nil, err
+		}
+		peer := exit
+		if n == exit {
+			peer = entry
+		}
+		if peer.Modules["backup"]["enabled"] != false {
+			changed := false
+			p["MIRROR_KEY"], err = ensure(sec, exit.Name+"/backup/mirror_key", randomHex(32), &changed)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				if err := sec.Save(); err != nil {
+					return nil, err
+				}
+			}
+			p["MIRROR_PEER"] = peer.Name
+			localIP, remoteIP, _, _, err := cascadeAddresses(exit)
+			if err != nil {
+				return nil, err
+			}
+			if n == entry {
+				localIP, remoteIP = remoteIP, localIP
+			}
+			p["MIRROR_LOCAL_IP"], p["MIRROR_PEER_IP"] = localIP, remoteIP
 		}
 	}
 	return p, nil

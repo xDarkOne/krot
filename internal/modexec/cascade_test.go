@@ -113,3 +113,35 @@ func TestCascadeReservesShareSettingsAndCredentials(t *testing.T) {
 		t.Fatal("removing the Reality hostname must disable the TCP reserve")
 	}
 }
+
+func TestCascadeXHTTPUsesExitVhostAndOwnerIdentity(t *testing.T) {
+	id, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := secrets.CreateWithKey(filepath.Join(t.TempDir(), "secrets.age"), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exit := &inventory.Node{Name: "exit", Host: "192.0.2.1", Role: "exit", Modules: map[string]map[string]any{
+		"cascade-awg0": {"reserve_transport": "xhttp"},
+		"nginx-tls":    {"names": []any{"exit.example.org"}},
+	}}
+	entry := &inventory.Node{Name: "entry", Role: "entry"}
+	inv := &inventory.Inventory{Nodes: map[string]*inventory.Node{"exit": exit, "entry": entry}}
+	server, err := Prepare(inv, exit, "cascade-awg0", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := Prepare(inv, entry, "cascade-awg0", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client["CASCADE_TLS_NAME"] != "exit.example.org" || client["CASCADE_UUID"] == "" || client["CASCADE_UUID"] != server["CASCADE_UUID"] || server["REALITY_PRIVATE"] != "" {
+		t.Fatal("XHTTP reserve settings do not match")
+	}
+	exit.Modules["nginx-tls"]["enabled"] = false
+	if err := ValidateCascadeReserve(exit); err == nil {
+		t.Fatal("accepted XHTTP without nginx")
+	}
+}

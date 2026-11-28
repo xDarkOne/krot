@@ -29,19 +29,20 @@ fi
 if [ "$VK_SIDE" = client ]; then
   systemctl is-active -q vpnkit-cascade-watch.service || die "watchdog каскада не запущен"
 fi
-if [ -n "${VK_REALITY_NAME:-}" ]; then
+if [ -n "${VK_CASCADE_TLS_NAME:-}${VK_REALITY_NAME:-}" ]; then
   systemctl is-active -q vpnkit-cascade-xray.service || die "Xray резерва не запущен"
   if [ "$VK_SIDE" = server ]; then
+    listen_port=${VK_REALITY_PORT:-19454}
     for _ in $(seq 1 5); do
       pid=$(systemctl show -p MainPID --value vpnkit-cascade-xray.service)
-      socket=$(ss -Hltp "sport = :$VK_REALITY_PORT")
+      socket=$(ss -Hltp "sport = :$listen_port")
       if [ "$pid" != 0 ] && grep -qF "pid=$pid," <<<"$socket"; then
-        say "Xray Reality принимает подключения на TCP/$VK_REALITY_PORT"
+        say "Xray резерва принимает подключения на TCP/$listen_port"
         exit 0
       fi
       sleep 1
     done
-    die "Xray Reality не слушает TCP/$VK_REALITY_PORT"
+    die "Xray резерва не слушает TCP/$listen_port"
   else
     systemctl is-active -q vpnkit-cascade-tun.service || die "sing-box резерва не запущен"
     ok=0

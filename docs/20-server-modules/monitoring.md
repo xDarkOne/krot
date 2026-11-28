@@ -10,6 +10,9 @@
 - `/etc/vpnkit/watch.conf` — настройки: имя узла, адрес выхода, данные соседа, дополнительные службы.
 - `/etc/vpnkit/alert.env` — токен Telegram и получатели (создаётся только если в пульте есть секреты `_global/alert/tg_token` и `_global/alert/tg_chats`).
 - `/var/lib/vpnkit/watch.state` — состояние проверок: сколько раз подряд не прошла каждая проверка и отправлялось ли уже оповещение.
+- `/usr/local/sbin/vpnkit-load` раз в минуту пишет локальные JSONL в `/var/lib/vpnkit-load/`: накопленные CPU ticks, память и swap в KiB, conntrack count/max, счётчики байтов интерфейсов и состояние каскада, если доступно. Хранятся текущий и 14 предыдущих UTC-дней; отсутствующие данные обозначаются `null` или пустым значением. Формат нового сборщика не гарантирует совместимость с ранее установленным рабочим `vpnkit-load`.
+- `/usr/local/sbin/vpnkit-versions` вручную показывает установленные версии, доступные обновления APT по уже имеющемуся индексу и состояние `autoupdate.timer`, если он установлен. Команда не обновляет индекс и не устанавливает обновления; модуль не устанавливает `autoupdate`.
+- `vpnkit-load.service` и `vpnkit-load.timer` выполняют сбор каждую минуту.
 - `vpnkit-watch.service` — oneshot-юнит, запускает скрипт один раз.
 - `vpnkit-watch.timer` — запускает проверку каждые 5 минут (первый раз через 3 минуты после загрузки).
 - Пакеты: `curl`, `bind9-dnsutils`, `openssl`, `iputils-ping`.
@@ -96,4 +99,4 @@ cat /var/lib/vpnkit/watch.state
 
 ## Откат
 
-`rollback` отключает `vpnkit-watch.timer` (если он был создан этим прогоном), восстанавливает снапшот и выполняет `systemctl daemon-reload`.
+`rollback` отключает созданные таймеры `vpnkit-watch.timer` и `vpnkit-load.timer` (если он был создан этим прогоном), восстанавливает снапшот и выполняет `systemctl daemon-reload`.

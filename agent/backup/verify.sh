@@ -7,4 +7,8 @@ age_min=$(( ($(date +%s) - $(stat -c %Y "$f")) / 60 ))
 [ "$(stat -c %a "$f")" = 600 ] || die "права копии не 600"
 grep -q "age-encryption.org" <<<"$(head -c 40 "$f")" || die "файл не похож на шифр age"
 systemctl is-enabled -q vpnkit-backup.timer || die "таймер не включён"
+if [ -n "${VK_MIRROR_PEER:-}" ]; then
+  systemctl is-active -q vpnkit-backup-peer.socket || die "сокет обмена копиями не запущен"
+  systemctl is-active -q vpnkit-backup-pull.timer || die "таймер обмена копиями не запущен"
+fi
 say "проверка backup: $(basename "$f") ($(du -h "$f" | cut -f1)), зашифрована, sha256 ок"

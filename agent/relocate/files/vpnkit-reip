@@ -12,7 +12,7 @@ ROOT=${REIP_ROOT:-}
 # Файлы Крота, где прошиты адреса. Свои добавляйте по одному пути в строке в /etc/vpnkit/reip.extra.
 FILES="/etc/network/interfaces /etc/network/interfaces.d/ipv6-link /etc/hosts /etc/vpnkit/*.conf /etc/vpnkit/cascade/*.json /etc/traffic-guard.exempt
 /etc/amnezia/amneziawg/*.conf /etc/wireguard/*.conf /etc/sing-box/*.json /etc/telemt/telemt.toml /opt/mtproxyl/mtproxy/telemt.toml
-/etc/aivpn/server.json /etc/nftables.conf /etc/nftables.d/*.nft /var/lib/vpnkit/node.addr $(cat /etc/vpnkit/reip.extra 2>/dev/null)"
+/etc/aivpn/server.json /etc/nftables.conf /etc/nftables.d/*.nft /var/lib/vpnkit/node.addr $(cat "$ROOT/etc/vpnkit/reip.extra" 2>/dev/null)"
 UNITS="awg-quick@awg0 awg-quick@awg1 awg-quick@awg2 traffic-guard telemt mtproxyl-telemt sing-box xray warp-ru nginx
 vpnkit-cascade-xray vpnkit-cascade-tun vpnkit-cascade-watch aivpn-server"
 OLD=(); NEW=(); APPLY=0
@@ -46,8 +46,11 @@ for pat in patterns:
         if os.path.isfile(m):
             rel = m[len(root):] if root and m.startswith(root) else m
             if rel not in seen:
+                resolved = os.path.realpath(m)
+                if root and os.path.commonpath([os.path.realpath(root), resolved]) != os.path.realpath(root):
+                    continue
                 seen.add(rel)
-                files.append((rel, os.path.realpath(m)))
+                files.append((rel, resolved))
 
 v4, v6 = {}, {}
 for l in os.environ["REIP_MAPS"].splitlines():
@@ -90,10 +93,11 @@ for f, p in files:
     if cnt:
         changed_files.append(f)
         if apply_:
-            b = bak + f
-            os.makedirs(os.path.dirname(b), exist_ok=True)
-            if not os.path.exists(b):
-                shutil.copy2(p, b)
+            if not root or os.environ.get("REIP_BACKUP") != "0":
+                b = bak + f
+                os.makedirs(os.path.dirname(b), exist_ok=True)
+                if not os.path.exists(b):
+                    shutil.copy2(p, b)
             tmp = p + ".reip-tmp"
             with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as w:
                 w.write("".join(out))
@@ -109,7 +113,10 @@ open(os.environ["REIP_CHANGED"], "w").write("\n".join(changed_files) + "\n")
 PY
 rc=$?; [ $rc = 0 ] || { echo "ОШИБКА переписывания файлов (код $rc)"; exit 1; }
 [ $APPLY = 1 ] || { echo "(пробный прогон: ничего не изменено; добавь --apply)"; exit 0; }
-[ -z "$ROOT" ] || { echo "копии прежних файлов: $BAK (REIP_ROOT: службы и сеть не трогаю)"; exit 0; }
+if [ -n "$ROOT" ]; then
+  [ "${REIP_BACKUP:-1}" = 0 ] || echo "копии прежних файлов: $BAK"
+  exit 0
+fi
 echo "копии прежних файлов: $BAK"
 
 # кэш публичного адреса WEB (MTProxyL 1.7+): сбрасываем, чтобы не вернулся старый IP

@@ -11,24 +11,35 @@ def env(name):
 
 
 def xray():
-    name = env("REALITY_NAME")
-    short_id = env("REALITY_SHORT_ID")
-    uuid = env("REALITY_UUID")
-    flow = "xtls-rprx-vision"
-
-    def reality(settings):
-        return {"network": "raw", "security": "reality", "realitySettings": settings}
+    tls_name = os.getenv("VK_CASCADE_TLS_NAME")
+    if tls_name:
+        uuid = env("CASCADE_UUID")
+        user = {"id": uuid}
+        port = 443
+        path = "/cascade/"
+        server_stream = {"network": "xhttp", "xhttpSettings": {"path": path}}
+        client_stream = dict(server_stream, security="tls", tlsSettings={"serverName": tls_name, "alpn": ["h2"]})
+    else:
+        name = env("REALITY_NAME")
+        uuid = env("REALITY_UUID")
+        user = {"id": uuid, "flow": "xtls-rprx-vision"}
+        port = int(env("REALITY_PORT"))
+        stream = {"network": "raw", "security": "reality"}
+        short_id = env("REALITY_SHORT_ID")
+        if env("SIDE") == "server":
+            server_stream = dict(stream, realitySettings={"target": f"{name}:443", "serverNames": [name],
+                                 "privateKey": env("REALITY_PRIVATE"), "shortIds": [short_id]})
+        else:
+            client_stream = dict(stream, realitySettings={"serverName": name, "fingerprint": "chrome",
+                                 "password": env("REALITY_PUBLIC"), "shortId": short_id})
 
     if env("SIDE") == "server":
         return {
             "log": {"loglevel": "warning", "access": "none"},
             "inbounds": [{
-                "listen": "0.0.0.0", "port": int(env("REALITY_PORT")), "protocol": "vless",
-                "settings": {"decryption": "none", "clients": [{"id": uuid, "flow": flow}]},
-                "streamSettings": reality({
-                    "target": f"{name}:443", "serverNames": [name],
-                    "privateKey": env("REALITY_PRIVATE"), "shortIds": [short_id],
-                }),
+                "listen": "127.0.0.1" if tls_name else "0.0.0.0", "port": 19454 if tls_name else port, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": [user]},
+                "streamSettings": server_stream,
                 "sniffing": {"enabled": True, "destOverride": ["http", "tls", "quic"], "routeOnly": True},
             }],
             "outbounds": [
@@ -51,10 +62,9 @@ def xray():
         }],
         "outbounds": [{
             "protocol": "vless",
-            "settings": {"vnext": [{"address": env("EXIT_IP"), "port": int(env("REALITY_PORT")),
-                                    "users": [{"id": uuid, "encryption": "none", "flow": flow}]}]},
-            "streamSettings": reality({"serverName": name, "fingerprint": "chrome",
-                                       "password": env("REALITY_PUBLIC"), "shortId": short_id}),
+            "settings": {"vnext": [{"address": env("EXIT_IP"), "port": port,
+                                    "users": [dict(user, encryption="none")]}]},
+            "streamSettings": client_stream,
         }],
     }
 
@@ -78,8 +88,8 @@ def watch():
         "peer": env("PEER_PUBLIC"), "tunnel_ip": env("PEER_TUN"),
         "endpoint": env("ENDPOINT"), "endpoint_v6": os.getenv("VK_ENDPOINT_V6", ""),
         "exit_host": env("EXIT_IP"), "exit_ssh_port": int(env("EXIT_SSH_PORT")),
-        "backup": bool(os.getenv("VK_REALITY_NAME")),
-        "reality_port": int(os.getenv("VK_REALITY_PORT", "0")),
+        "backup": bool(os.getenv("VK_CASCADE_TLS_NAME") or os.getenv("VK_REALITY_NAME")),
+        "reality_port": 443 if os.getenv("VK_CASCADE_TLS_NAME") else int(os.getenv("VK_REALITY_PORT", "0")),
         "telegram_prefixes": env("TG_PREFIXES").split(),
     }
 

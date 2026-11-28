@@ -77,18 +77,35 @@ if [ -z "$NODE" ] && [ -f "$STAGE/meta/node.txt" ]; then
 fi
 [ -n "$NODE" ] || { echo "ОШИБКА: не удалось определить имя узла в архиве" >&2; exit 1; }
 
-OLD_IP=$(awk '$1=="address"{sub("/.*","",$2); print $2; exit}' "$STAGE/etc/network/interfaces" 2>/dev/null || true)
-OLD_GW=$(awk '$1=="gateway"{print $2; exit}' "$STAGE/etc/network/interfaces" 2>/dev/null || true)
-OLD_IFACE=$(awk '$1=="iface" && $2!="lo" && $3=="inet"{print $2; exit}' "$STAGE/etc/network/interfaces" 2>/dev/null || echo eth0)
-OLD_IFACE=${OLD_IFACE:-eth0}
+OLD_IFACE=$(awk '
+  /^--- routes v4 ---/ { v4=1; next }
+  /^--- routes v6 ---/ { exit }
+  v4 && $1=="default" { for(i=1;i<NF;i++) if($i=="dev") {print $(i+1); exit} }
+' "$STAGE/meta/network.txt" 2>/dev/null || true)
+OLD_IP=$(awk -v dev="$OLD_IFACE" '$1==dev {
+  for(i=3;i<=NF;i++) if($i ~ /^[0-9.]+\/[0-9]+$/) {sub("/.*","",$i); print $i; exit}
+}' "$STAGE/meta/network.txt" 2>/dev/null || true)
+OLD_IP6=$(awk -v dev="$OLD_IFACE" '$1==dev {
+  for(i=3;i<=NF;i++) if($i ~ /^[23][0-9a-fA-F]*:.*\//) {sub("/.*","",$i); print $i; exit}
+}' "$STAGE/meta/network.txt" 2>/dev/null || true)
+OLD_GW=$(awk '
+  /^--- routes v4 ---/ { v4=1; next }
+  /^--- routes v6 ---/ { exit }
+  v4 && $1=="default" { for(i=1;i<NF;i++) if($i=="via") {print $(i+1); exit} }
+' "$STAGE/meta/network.txt" 2>/dev/null || true)
+OLD_IP=${OLD_IP:-$(awk '$1=="address" && $2 ~ /^[0-9.]+\//{sub("/.*","",$2); print $2; exit} $1=="address" && $2 ~ /^[0-9.]+$/{print $2; exit}' "$STAGE/etc/network/interfaces" 2>/dev/null || true)}
+OLD_GW=${OLD_GW:-$(awk '$1=="gateway" && $2 ~ /^[0-9.]+$/{print $2; exit}' "$STAGE/etc/network/interfaces" 2>/dev/null || true)}
+OLD_IFACE=${OLD_IFACE:-$(awk '$1=="iface" && $2!="lo" && $3=="inet"{print $2; exit}' "$STAGE/etc/network/interfaces" 2>/dev/null || true)}
+OLD_ARCH=$(awk -F= '$1=="ARCH"{print $2}' "$STAGE/meta/node.txt" 2>/dev/null || true)
 
 log "Архив узла: NODE=$NODE (ROLE=${ROLE:-?})"
-log "Старый сервер: ${OLD_IP:-?} (gw ${OLD_GW:-?}, iface $OLD_IFACE)"
+log "Старый сервер: ${OLD_IP:-?} (gw ${OLD_GW:-?}, iface ${OLD_IFACE:-?})"
 log "Новый сервер:  ${NEW_IP:-?}/$NEW_PLEN (gw ${NEW_GW:-?}, iface $NEW_IFACE, IPv6 $NEW_IP6)"
 
 if [ -d "$STAGE/sqlite" ]; then
   for db in "$STAGE/sqlite"/*; do
     [ -f "$db" ] || continue
+    [ "$(basename "$db")" != manifest.tsv ] || continue
     if command -v sqlite3 >/dev/null 2>&1; then
       res=$(sqlite3 "$db" "PRAGMA integrity_check;" 2>&1 || true)
       log "SQLite $(basename "$db"): $res"
@@ -112,6 +129,7 @@ fi
 [ -n "$NEW_IP" ] && [ -n "$NEW_GW" ] || { echo "ОШИБКА: не удалось определить IP/шлюз нового сервера на $NEW_IFACE" >&2; exit 1; }
 
 ARCH=$(dpkg --print-architecture)
+[ -z "$OLD_ARCH" ] || [ "$ARCH" = "$OLD_ARCH" ] || { echo "ОШИБКА: архив $OLD_ARCH, новый узел $ARCH" >&2; exit 1; }
 case "$ARCH" in
   amd64) XRAY_ASSET="Xray-linux-64.zip"; SB_RE='linux[_-]amd64\.deb$' ;;
   arm64) XRAY_ASSET="Xray-linux-arm64-v8a.zip"; SB_RE='linux[_-]arm64\.deb$' ;;
@@ -124,10 +142,11 @@ BASE_PKGS=(
   age nftables nginx libnginx-mod-stream certbot python3-certbot fail2ban
   curl jq dnsutils sqlite3 busybox-static wireguard-tools
   dkms build-essential "linux-headers-$(uname -r)"
-  chrony python3 python3-venv python3-pip qrencode openssl iproute2 ca-certificates
+  chrony python3 python3-venv python3-pip python3-pil fonts-dejavu-core qrencode openssl iproute2 ca-certificates
 )
 [ -d "$STAGE/etc/dnsmasq.d" ] && BASE_PKGS+=(dnsmasq)
 [ -f "$STAGE/etc/danted.conf" ] && BASE_PKGS+=(dante-server)
+[ -d "$STAGE/opt/mtproxyl" ] && BASE_PKGS+=(haproxy cron)
 apt-get install -y -qq "${BASE_PKGS[@]}"
 
 # Системные пользователи, если соответствующие сервисы были в бэкапе
@@ -142,7 +161,7 @@ if [ -d "$STAGE/etc/telemt" ]; then
 fi
 
 # Установка Xray (+ geoip/geosite) с проверкой SHA-256
-if [ -d "$STAGE/usr/local/etc/xray" ] && [ ! -x /usr/local/bin/xray ]; then
+if [ -d "$STAGE/usr/local/etc/xray" ] && [ ! -x "$STAGE/usr/local/bin/xray" ] && [ ! -x /usr/local/bin/xray ]; then
   log "Скачиваю и проверяю Xray-core ($XRAY_ASSET)..."
   XTMP=$(mktemp -d)
   rel=$(curl -fsSL https://api.github.com/repos/XTLS/Xray-core/releases/latest)
@@ -177,11 +196,28 @@ if [ -d "$STAGE/etc/sing-box" ] && ! command -v sing-box >/dev/null 2>&1; then
   rm -rf "$STMP"
 fi
 
-USE_NETPLAN=0
-if ls /etc/netplan/*.yaml >/dev/null 2>&1 && systemctl is-active --quiet systemd-networkd 2>/dev/null; then
-  USE_NETPLAN=1
+# Сеть нового VPS уже работает. Старые адреса нужны только для конфигураций приложений.
+rm -rf -- "$STAGE/etc/network" "$STAGE/etc/netplan"
+maps=()
+[ -z "$OLD_IP" ] || [ "$OLD_IP" = "$NEW_IP" ] || maps+=(--map "$OLD_IP" "$NEW_IP")
+[ -z "$OLD_GW" ] || [ "$OLD_GW" = "$NEW_GW" ] || maps+=(--map "$OLD_GW" "$NEW_GW")
+[ -z "$OLD_IP6" ] || [ "$NEW_IP6" = - ] || [ "$OLD_IP6" = "$NEW_IP6" ] || maps+=(--map "$OLD_IP6" "$NEW_IP6")
+if [ "${#maps[@]}" -gt 0 ]; then
+  reip=$STAGE/usr/local/sbin/vpnkit-reip
+  [ -x "$reip" ] || reip=/usr/local/sbin/vpnkit-reip
+  [ -x "$reip" ] || { echo "ОШИБКА: для замены адресов нужен vpnkit-reip" >&2; exit 1; }
+  REIP_ROOT="$STAGE" REIP_BACKUP=0 "$reip" "${maps[@]}" --apply
 fi
-[ -f /etc/network/interfaces ] && cp -a /etc/network/interfaces /root/interfaces.new-vps.orig
+if [ -n "$OLD_IFACE" ] && [ "$NEW_IFACE" != "$OLD_IFACE" ]; then
+  log "Адаптирую имя сетевого интерфейса: $OLD_IFACE -> $NEW_IFACE"
+  old_pattern=${OLD_IFACE//./\\.}
+  for f in "$STAGE"/etc/nftables.conf "$STAGE"/etc/nftables.d/*.nft "$STAGE"/etc/danted.conf \
+           "$STAGE"/usr/local/sbin/zapret2-scope.sh "$STAGE"/usr/local/sbin/vpnkit-watch.sh \
+           "$STAGE"/usr/local/sbin/vpnkit-autoreip "$STAGE"/opt/mtproxyl/settings.conf; do
+    [ -f "$f" ] || continue
+    sed -i "s/\b${old_pattern}\b/${NEW_IFACE}/g" "$f"
+  done
+fi
 
 log "Распаковываю конфиги и файлы узла..."
 for top in etc usr opt var root; do
@@ -196,22 +232,36 @@ done
 
 if [ -d "$STAGE/sqlite" ]; then
   log "Восстанавливаю базы SQLite..."
-  for db in "$STAGE/sqlite"/*; do
-    [ -f "$db" ] || continue
-    bn=$(basename "$db")
-    target=$(echo "$bn" | sed 's/^_/\//; s/_/\//g')
-    case "$bn" in
-      _var_lib_vpn-bot_stats.db) target=/var/lib/vpn-bot/stats.db ;;
-      _var_lib_vpnkit_panel.db) target=/var/lib/vpnkit/panel.db ;;
-      _etc_csqtt_csqtt.db) target=/etc/csqtt/csqtt.db ;;
-    esac
+  restore_db() {
+    local db="$1" target="$2" chk
     mkdir -p "$(dirname "$target")"
     rm -f "${target}-wal" "${target}-shm"
     cp -a "$db" "$target"
     chk=$(sqlite3 "$target" "PRAGMA integrity_check;")
     [ "$chk" = ok ] || { echo "ОШИБКА проверки $target: $chk" >&2; exit 1; }
     log "  восстановлена: $target"
-  done
+  }
+  if [ -f "$STAGE/sqlite/manifest.tsv" ]; then
+    while IFS=$'\t' read -r snapshot target; do
+      [[ "$snapshot" =~ ^db-[0-9]+$ ]] || { echo "ОШИБКА: неверное имя снимка SQLite" >&2; exit 1; }
+      case "$target" in /*) ;; *) echo "ОШИБКА: неверный путь SQLite" >&2; exit 1 ;; esac
+      [ -f "$STAGE/sqlite/$snapshot" ] || { echo "ОШИБКА: нет снимка $snapshot" >&2; exit 1; }
+      restore_db "$STAGE/sqlite/$snapshot" "$target"
+    done < "$STAGE/sqlite/manifest.tsv"
+  else
+    # Совместимость с архивами до появления манифеста.
+    for db in "$STAGE/sqlite"/*; do
+      [ -f "$db" ] || continue
+      bn=$(basename "$db")
+      target=$(echo "$bn" | sed 's/^_/\//; s/_/\//g')
+      case "$bn" in
+        _var_lib_vpn-bot_stats.db) target=/var/lib/vpn-bot/stats.db ;;
+        _var_lib_vpnkit_panel.db) target=/var/lib/vpnkit/panel.db ;;
+        _etc_csqtt_csqtt.db) target=/etc/csqtt/csqtt.db ;;
+      esac
+      restore_db "$db" "$target"
+    done
+  fi
 fi
 
 AWG_SRC=$(ls -d /usr/src/amneziawg-* 2>/dev/null | sort -V | tail -1 || true)
@@ -234,52 +284,42 @@ if [ -f /opt/mtproxyl-tgbot/requirements.txt ] && [ ! -x /opt/mtproxyl-tgbot/ven
 fi
 [ -d /opt/mtproxyl-tgbot ] && chown -R mtproxyl-tgbot:mtproxyl-tgbot /opt/mtproxyl-tgbot 2>/dev/null || true
 [ -d /var/lib/mtproxyl-panel ] && chown -R mtproxyl-panel:mtproxyl-panel /var/lib/mtproxyl-panel /etc/mtproxyl-panel 2>/dev/null || true
+[ -d /etc/telemt ] && chown -R root:telemt /etc/telemt
 [ -x /opt/mtproxyl/mtproxyl.sh ] && ln -sf /opt/mtproxyl/mtproxyl.sh /usr/local/bin/mtproxyl
 [ -f /usr/local/etc/xray/config.json ] && { chown root:nogroup /usr/local/etc/xray/config.json 2>/dev/null || true; chmod 640 /usr/local/etc/xray/config.json 2>/dev/null || true; }
-
-if [ "$NEW_IFACE" != "$OLD_IFACE" ]; then
-  log "Адаптирую имя сетевого интерфейса: $OLD_IFACE -> $NEW_IFACE"
-  for f in /etc/nftables.conf /etc/nftables.d/*.nft /etc/network/interfaces /etc/network/interfaces.d/ipv6-link \
-           /usr/local/sbin/zapret2-scope.sh /usr/local/sbin/vpnkit-watch.sh \
-           /usr/local/sbin/vpnkit-autoreip /opt/mtproxyl/settings.conf; do
-    [ -f "$f" ] || continue
-    sed -i "s/\b${OLD_IFACE}\b/${NEW_IFACE}/g" "$f"
-  done
-fi
-
-if [ -f /etc/network/interfaces ] && [ "$USE_NETPLAN" = 0 ]; then
-  sed -i -E "s|(address[[:space:]]+[0-9.]+)/[0-9]+|\1/${NEW_PLEN}|" /etc/network/interfaces
+if [ -s "$STAGE/meta/dante.hash" ]; then
+  id -u krot-socks >/dev/null 2>&1 || useradd -r -M -s /usr/sbin/nologin krot-socks
+  printf 'krot-socks:%s\n' "$(cat "$STAGE/meta/dante.hash")" | chpasswd -e
+elif grep -qs '^# vpnkit exit-socks' /etc/danted.conf && ! id -u krot-socks >/dev/null 2>&1; then
+  warn 'Старый архив без учётных данных Dante. Переустановите exit-socks с исходным secrets.age.'
 fi
 
 sysctl --system >/dev/null 2>&1 || true
 
-# Перенастройка IP через relocate (DNS переключается только с --switch-dns)
-CF_TMP=""
-if [ "$SWITCH_DNS" = 0 ] && [ -f /etc/vpnkit/cloudflare.conf ]; then
-  CF_TMP=/etc/vpnkit/cloudflare.conf.restore-hold
-  mv /etc/vpnkit/cloudflare.conf "$CF_TMP"
-fi
-if [ -x /usr/local/sbin/relocate ] && [ -n "${OLD_IP:-}" ] && [ "$OLD_IP" != "$NEW_IP" ]; then
-  log "Переписываю IP: $OLD_IP -> $NEW_IP (шлюз $NEW_GW)..."
-  NEW_SELF="$NEW_IP" NEW_GW="$NEW_GW" NEW_SELF6="$NEW_IP6" /usr/local/sbin/relocate -y || warn "relocate вернул ненулевой код"
-fi
-[ -n "$CF_TMP" ] && [ -f "$CF_TMP" ] && mv "$CF_TMP" /etc/vpnkit/cloudflare.conf
-
 log "Проверяю конфигурации и запускаю службы..."
 systemctl daemon-reload
 [ -f /etc/nftables.conf ] && nft -c -f /etc/nftables.conf && nft -f /etc/nftables.conf
-[ -d /etc/nginx ] && nginx -t && systemctl enable --now nginx
+[ -d /etc/nginx ] && { nginx -t; systemctl enable nginx; systemctl restart nginx; }
 [ -f /usr/local/etc/xray/config.json ] && /usr/local/bin/xray run -test -config /usr/local/etc/xray/config.json && systemctl enable --now xray
 [ -f /etc/sing-box/config.json ] && sing-box check -c /etc/sing-box/config.json && systemctl enable --now sing-box
 
-for u in nftables fail2ban awg-quick@awg0 awg-quick@awg1 awg-quick@awg2 dnsmasq danted \
+failed=0
+for u in nftables.service fail2ban.service awg-quick@awg0.service awg-quick@awg1.service awg-quick@awg2.service dnsmasq.service danted.service \
          vpnkit-cascade-xray vpnkit-cascade-tun vpnkit-cascade-watch \
          telemt mtproxyl-telemt mtproxyl-zapret2 mtproxyl-panel mtproxyl-tgbot \
-         vpn-bot vpn-panel csqtt aivpn-server traffic-guard \
-         vpnkit-watch.timer vpnkit-backup.timer vpnkit-gen.timer; do
-  out=$(systemctl list-unit-files "$u*" --no-legend 2>/dev/null || true)
-  if [ -n "$out" ]; then
-    systemctl enable --now "$u" 2>/dev/null || true
+         vpn-bot vpnkit-panel csqtt aivpn-server warp-ru traffic-guard \
+         vpn-stats.timer vpnkit-panel-reminders.timer vpnkit-watch.timer vpnkit-load.timer \
+         vpnkit-backup.timer vpnkit-backup-peer.socket vpnkit-backup-pull.timer vpnkit-gen.timer; do
+  [[ "$u" == *.* ]] || u=$u.service
+  if [ -e "/etc/systemd/system/$u" ] || [ -e "/etc/systemd/system/multi-user.target.wants/$u" ]; then
+    case "$u" in
+      dnsmasq.service|danted.service|fail2ban.service) operation=restart ;;
+      *) operation=start ;;
+    esac
+    if ! systemctl "$operation" "$u"; then
+      warn "не запущен $u"
+      failed=1
+    fi
   fi
 done
 
@@ -288,9 +328,11 @@ log "=== ИТОГОВАЯ ПРОВЕРКА ==="
 systemctl --failed --no-pager || true
 [ -x /usr/local/sbin/vpnkit-watch.sh ] && /usr/local/sbin/vpnkit-watch.sh || true
 echo
-if [ "$SWITCH_DNS" = 0 ] && [ -n "${OLD_IP:-}" ] && [ "$OLD_IP" != "$NEW_IP" ]; then
-  echo "DNS ещё НЕ переключён. После проверки выполни:"
-  echo "  vpnkit-dns move $OLD_IP $NEW_IP --apply"
+if [ "$failed" = 0 ] && [ "$SWITCH_DNS" = 1 ] && [ -n "$OLD_IP" ] && [ "$OLD_IP" != "$NEW_IP" ]; then
+  /usr/local/sbin/vpnkit-dns move "$OLD_IP" "$NEW_IP" --apply
+elif [ -n "$OLD_IP" ] && [ "$OLD_IP" != "$NEW_IP" ]; then
+  echo "После проверки переключите DNS: vpnkit-dns move $OLD_IP $NEW_IP --apply"
 fi
 echo "ВАЖНО: удали приватный ключ с сервера после восстановления:"
 echo "  shred -u '$KEYFILE'"
+exit "$failed"

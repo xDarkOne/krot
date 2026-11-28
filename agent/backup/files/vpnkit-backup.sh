@@ -36,14 +36,22 @@ tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 
 # 1. целостные копии баз SQLite (живые базы с WAL нельзя просто tar-ить)
 mkdir -p "$tmp/sqlite" "$tmp/meta"
+db_index=0
+: > "$tmp/sqlite/manifest.tsv"
 for db in $SQLITE; do
   [ -f "$db" ] || continue
-  python3 - "$db" "$tmp/sqlite/$(echo "$db" | tr / _)" <<'EOF'
+  case "$db" in /*) ;; *) fail "путь SQLite должен быть абсолютным: $db" ;; esac
+  db_index=$((db_index + 1))
+  snapshot="db-$db_index"
+  python3 - "$db" "$tmp/sqlite/$snapshot" <<'EOF'
 import sqlite3, sys
 src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
 dst = sqlite3.connect(sys.argv[2])
 src.backup(dst); dst.close(); src.close()
 EOF
+  chmod --reference="$db" "$tmp/sqlite/$snapshot"
+  chown --reference="$db" "$tmp/sqlite/$snapshot"
+  printf '%s\t%s\n' "$snapshot" "$db" >> "$tmp/sqlite/manifest.tsv"
 done
 
 # 1а. метаданные узла для восстановления на чистый VPS (пакеты, юниты, версии)
@@ -52,6 +60,7 @@ done
   echo "HOST=$(hostname -f 2>/dev/null || hostname)"
   echo "DATE=$(date -Is)"
   echo "KERNEL=$(uname -r)"
+  echo "ARCH=$(dpkg --print-architecture)"
   grep -E '^(PRETTY_NAME|VERSION_ID|VERSION_CODENAME)=' /etc/os-release 2>/dev/null || true
 } > "$tmp/meta/node.txt"
 apt-mark showmanual 2>/dev/null | sort > "$tmp/meta/dpkg-manual.txt" || true
@@ -71,19 +80,32 @@ systemctl list-unit-files --state=enabled --no-legend 2>/dev/null | awk '{print 
   echo "--- routes v6 ---"
   ip -6 route show 2>/dev/null || true
 } > "$tmp/meta/network.txt"
+if grep -qs '^# vpnkit exit-socks' /etc/danted.conf; then
+  getent shadow krot-socks | cut -d: -f2 > "$tmp/meta/dante.hash"
+  [ -s "$tmp/meta/dante.hash" ] || fail 'нет учётных данных Dante'
+fi
 
 # 2. список путей и исключений (шаблоны НЕ раскрывать как маски файлов)
 set -f
 list=()
-for p in $PATHS; do [ -e "$p" ] && list+=("$p"); done
+for p in $PATHS; do
+  case "$p" in
+    *[\*\?\[]*)
+      while IFS= read -r match; do [ -e "$match" ] && list+=("$match"); done < <(compgen -G "$p" || true)
+      ;;
+    *) [ -e "$p" ] && list+=("$p") ;;
+  esac
+done
 ex=()
 for e in $EXCLUDES; do ex+=("--exclude=$e"); done
 set +f
 
 # 3. архив → шифрование; открытый текст на диск не пишется
+set +e
 set +o pipefail
 tar czf - --warning=no-file-changed "${ex[@]}" "${list[@]}" -C "$tmp" sqlite meta 2>"$tmp/tar.err" | age -R "$RCPT" -o "$OUT/$name.tar.gz.age.part"
 rc=("${PIPESTATUS[@]}")
+set -e
 set -o pipefail
 { grep -vE 'Removing leading|socket ignored' "$tmp/tar.err" || true; } | head -5 | while read -r l; do log "tar: $l"; done
 # tar: 0 — хорошо, 1 — файл менялся во время чтения (архив цел), больше — ошибка

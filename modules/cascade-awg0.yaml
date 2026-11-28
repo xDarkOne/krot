@@ -25,6 +25,9 @@ params:
 - name: exit_ipv6
   type: string
   note: глобальный IPv6 выхода для резервного транспорта AWG
+- name: reserve_transport
+  type: string
+  note: xhttp через nginx выхода на 443, reality или none
 - name: reality_server_name
   type: string
   note: имя внешнего TLS-сайта, включает отдельный TCP-резерв

@@ -15,7 +15,7 @@ reserve_service() {
   fi
 }
 
-if [ -n "${VK_REALITY_NAME:-}" ]; then
+if [ -n "${VK_CASCADE_TLS_NAME:-}${VK_REALITY_NAME:-}" ]; then
   mkdir -p "$reserve"
   chmod 700 "$reserve"
   xhave=$("$bin/xray" version 2>/dev/null | awk 'NR==1{print $2}' || true)
@@ -30,7 +30,7 @@ if [ -n "${VK_REALITY_NAME:-}" ]; then
   # systemd загружает конфиг через приватные credentials, Xray работает непривилегированно.
   cat <<'UNIT' | put "$units/vpnkit-cascade-xray.service" 644
 [Unit]
-Description=Krot cascade Reality
+Description=Krot cascade Xray
 Wants=network-online.target
 After=network-online.target
 [Service]
@@ -90,8 +90,36 @@ WantedBy=multi-user.target
 UNIT
 fi
 
+# nginx-tls owns the exit vhost and includes per-name site snippets.
+if [ "$VK_SIDE" = server ]; then
+  for snippet in /etc/nginx/vpnkit.d/*-site-cascade.conf; do
+    [ -f "$snippet" ] || continue
+    [ "$snippet" != "/etc/nginx/vpnkit.d/${VK_CASCADE_TLS_NAME:-}-site-cascade.conf" ] || continue
+    snapshot "$snippet"
+    rm -f "$snippet"
+    touch "$VK_RUN/cascade-nginx-changed"
+  done
+  if [ -n "${VK_CASCADE_TLS_NAME:-}" ]; then
+    test -f "/etc/nginx/sites-enabled/vpnkit-$VK_CASCADE_TLS_NAME" || die "сначала установите nginx-tls на выходе"
+    snippet="/etc/nginx/vpnkit.d/$VK_CASCADE_TLS_NAME-site-cascade.conf"
+    cat <<'NGINX' | put "$snippet" 644
+location ^~ /cascade/ {
+    proxy_pass http://127.0.0.1:19454;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off;
+    proxy_request_buffering off;
+    client_max_body_size 0;
+    proxy_read_timeout 300s;
+}
+NGINX
+    if changed "$snippet"; then touch "$VK_RUN/cascade-nginx-changed"; fi
+  fi
+  if [ -e "$VK_RUN/cascade-nginx-changed" ]; then nginx -t -q && systemctl reload nginx || die "nginx: резерв каскада"; fi
+fi
+
 systemctl daemon-reload
-if [ -n "${VK_REALITY_NAME:-}" ]; then
+if [ -n "${VK_CASCADE_TLS_NAME:-}${VK_REALITY_NAME:-}" ]; then
   reserve_service vpnkit-cascade-xray.service "$reserve/xray.json" "$bin/xray"
   if [ "$VK_SIDE" = client ]; then
     reserve_service vpnkit-cascade-tun.service "$reserve/tun.json" "$bin/sing-box"

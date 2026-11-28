@@ -144,10 +144,11 @@ function reserveFields() {
     };
     return el('details', {},
         el('summary', {}, 'Резервные маршруты каскада'),
+        el('p', {class: 'muted small'}, 'Полный каскад использует XHTTP через имя выхода. Чтобы выбрать Reality, укажите внешний TLS 1.3 / HTTP/2 сайт и при необходимости порт.'),
         el('div', {class: 'form'},
             field('exitIPv6', 'IPv6 выхода', {placeholder: '2001:db8::20'}),
-            field('realityServerName', 'TLS-сайт для TCP-резерва', {placeholder: 'Имя сайта с TLS 1.3 / HTTP/2'}),
-            field('realityPort', 'TCP-порт резерва', {type: 'number', min: '1', max: '65535', placeholder: '24443'})));
+            field('realityServerName', 'TLS-сайт для Reality', {placeholder: 'Имя сайта с TLS 1.3 / HTTP/2'}),
+            field('realityPort', 'TCP-порт Reality', {type: 'number', min: '1', max: '65535', placeholder: '24443'})));
 }
 
 function serverStep(key) {
@@ -371,7 +372,7 @@ function catalogStep() {
                 const wanted = !c.auto && (W.choices[name] ?? (c.default || c.required));
                 st.note.className = 'small ' + (s.skip && wanted ? 'err' : 'muted');
             }
-            telegram.hidden = !(pv.steps || []).some(s => s.module === 'vpn-bot' && !s.skip);
+            telegram.hidden = !(pv.steps || []).some(s => ['vpn-bot', 'vpn-panel', 'mtproxy'].includes(s.module) && !s.skip);
             const pr = pv.problems || [];
             problems.replaceChildren(...pr.map((p) => el('div', {class: 'checks bad'}, '✗ ' + p)));
             go.disabled = pr.length ? '' : null;

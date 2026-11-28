@@ -9,6 +9,7 @@ for unit in vpnkit-cascade-watch.service vpnkit-cascade-tun.service vpnkit-casca
   fi
 done
 restore_snapshot
+if [ -e "$VK_RUN/cascade-nginx-changed" ]; then nginx -t -q && systemctl reload nginx; fi
 systemctl daemon-reload
 # своя таблица NAT/MSS: перезагрузка nftables её не удалит (flush ruleset нет) — снимаем явно,
 # если файла модуля больше нет

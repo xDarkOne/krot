@@ -1,12 +1,17 @@
 # monitoring: vpnkit-watch раз в 5 минут, оповещения в Telegram (если пульт знает токен).
-# Параметры: VK_NODE, VK_EXIT_IP, VK_PEER_NAME, VK_PEER_TUN, VK_PEER_PUBLIC, VK_PEER_TCP,
+# Параметры: VK_NODE, VK_ROLE, VK_EXIT_IP, VK_PEER_NAME, VK_PEER_TUN, VK_PEER_PUBLIC, VK_PEER_TCP,
 # VK_SERVICES_EXTRA, VK_TG_TOKEN, VK_TG_CHATS (последние два — из секретов пульта).
 # Описание — docs/20-server-modules/monitoring.md
-: "${VK_NODE:?}" "${VK_EXIT_IP:=}" "${VK_PEER_NAME:=}" "${VK_PEER_TUN:=}" "${VK_PEER_PUBLIC:=}" "${VK_PEER_TCP:=}"
+: "${VK_NODE:?}" "${VK_ROLE:?}" "${VK_EXIT_IP:=}" "${VK_PEER_NAME:=}" "${VK_PEER_TUN:=}" "${VK_PEER_PUBLIC:=}" "${VK_PEER_TCP:=}"
 : "${VK_SERVICES_EXTRA:=}" "${VK_TG_TOKEN:=}" "${VK_TG_CHATS:=}"
 [ -s "$VK_RUN/src/vpnkit-watch.sh" ] || die "нет файла vpnkit-watch.sh от пульта"
 [ -s "$VK_RUN/src/vpnkit-load.py" ] || die "нет файла vpnkit-load.py от пульта"
 [ -s "$VK_RUN/src/vpnkit-versions.sh" ] || die "нет файла vpnkit-versions.sh от пульта"
+[ "$VK_ROLE" != exit ] || {
+  [ -s "$VK_RUN/src/vpnkit-conntrack" ] || die "нет файла vpnkit-conntrack от пульта"
+  [ -s "$VK_RUN/src/vpnkit-conntrack.service" ] || die "нет юнита vpnkit-conntrack.service от пульта"
+  [ -s "$VK_RUN/src/vpnkit-conntrack.timer" ] || die "нет таймера vpnkit-conntrack.timer от пульта"
+}
 apt_install curl bind9-dnsutils openssl iputils-ping
 
 put /usr/local/sbin/vpnkit-watch.sh 755 < "$VK_RUN/src/vpnkit-watch.sh"
@@ -37,5 +42,13 @@ printf '[Unit]\nDescription=vpnkit: проверка узла каждые 5 м�
 printf '[Unit]\nDescription=vpnkit: сбор нагрузки\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/vpnkit-load\n' | put /etc/systemd/system/vpnkit-load.service 644
 printf '[Unit]\nDescription=vpnkit: сбор нагрузки каждую минуту\n[Timer]\nOnCalendar=*-*-* *:*:00\n[Install]\nWantedBy=timers.target\n' | put /etc/systemd/system/vpnkit-load.timer 644
 [ -e /etc/systemd/system/timers.target.wants/vpnkit-load.timer ] || echo vpnkit-load.timer >> "$VK_RUN/created.list"
+if [ "$VK_ROLE" = exit ]; then
+  apt_install conntrack
+  put /usr/local/sbin/vpnkit-conntrack 755 < "$VK_RUN/src/vpnkit-conntrack"
+  put /etc/systemd/system/vpnkit-conntrack.service 644 < "$VK_RUN/src/vpnkit-conntrack.service"
+  put /etc/systemd/system/vpnkit-conntrack.timer 644 < "$VK_RUN/src/vpnkit-conntrack.timer"
+  [ -e /etc/systemd/system/timers.target.wants/vpnkit-conntrack.timer ] || echo vpnkit-conntrack.timer >> "$VK_RUN/created.list"
+fi
 systemctl daemon-reload
 systemctl enable -q --now vpnkit-watch.timer vpnkit-load.timer
+[ "$VK_ROLE" != exit ] || systemctl enable -q --now vpnkit-conntrack.timer

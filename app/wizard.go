@@ -91,7 +91,9 @@ type WSetup struct {
 	Topology          string          `json:"topology"` // cascade (вход + выход) | solo (один сервер)
 	Entry             WServer         `json:"entry"`    // в solo — единственный сервер
 	Exit              WServer         `json:"exit"`
-	Domain            string          `json:"domain"`     // пусто — без домена
+	Domain            string          `json:"domain"` // пусто — без домена
+	ApexSite          bool            `json:"apexSite"`
+	CloudflareToken   string          `json:"cloudflareToken"`
 	TunnelName        string          `json:"tunnelName"` // имя туннелей на входе (es.<домен>)
 	SubName           string          `json:"subName"`    // подписки и маска Telegram (ru.<домен>)
 	ExitIPv6          string          `json:"exitIPv6"`
@@ -112,6 +114,9 @@ func (w WSetup) build() (*inventory.Inventory, error) {
 	var en, xn []string
 	if w.Domain != "" {
 		en = uniq(w.TunnelName, w.SubName, w.WebName)
+		if w.ApexSite {
+			en = uniq(append(en, w.Domain)...)
+		}
 		if w.WebName != "" && (w.WebName == w.SubName || w.WebName == w.TunnelName) {
 			return nil, fmt.Errorf("для WEB Proxy нужно отдельное DNS-имя")
 		}
@@ -206,6 +211,10 @@ func (a *App) WCreate(w WSetup) (State, error) {
 	}
 	token := strings.TrimSpace(w.TelegramToken)
 	mtToken := strings.TrimSpace(w.MTProxyToken)
+	cfToken := strings.TrimSpace(w.CloudflareToken)
+	if cfToken != "" && (w.Domain == "" || !modexec.ValidDNSControlToken(cfToken)) {
+		return State{}, fmt.Errorf("укажите зону и токен Cloudflare для переезда")
+	}
 	entry := inv.Nodes[w.Entry.Name]
 	selected := wizard.Select(inv.Topo(), entry)
 	var admins []string
@@ -293,7 +302,12 @@ func (a *App) WCreate(w WSetup) (State, error) {
 			return State{}, err
 		}
 	}
-	if token != "" || mtToken != "" {
+	if cfToken != "" {
+		if err := s.Set(modexec.DNSControlTokenKey, cfToken); err != nil {
+			return State{}, err
+		}
+	}
+	if token != "" || mtToken != "" || cfToken != "" {
 		if err := s.Save(); err != nil {
 			return State{}, err
 		}

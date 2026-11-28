@@ -35,6 +35,19 @@ send() {  # $1 — текст. Сначала обычным путём, при 
   return $ok
 }
 
+# Внутренний вызов от vpnkit-conntrack. Его состояние и пороги живут в отдельном
+# сборщике; здесь остаётся единый путь доставки Telegram (и журнал без бота).
+if [ "${1:-}" = --notify-conntrack ]; then
+  [ "$#" = 4 ] || { echo "usage: vpnkit-watch.sh --notify-conntrack high|recovered count limit" >&2; exit 2; }
+  case "$2" in high|recovered) ;; *) echo "invalid conntrack notification" >&2; exit 2 ;; esac
+  [[ $3 =~ ^[0-9]+$ && $4 =~ ^[1-9][0-9]*$ ]] || { echo "invalid conntrack notification" >&2; exit 2; }
+  case "$2" in
+    high) send "🔴 $NODE: conntrack заполнен на $3/$4" ;;
+    recovered) send "🟢 $NODE: conntrack восстановился ($3/$4)" ;;
+  esac
+  exit $?
+fi
+
 # --- проверки ----------------------------------------------------------------
 declare -A RESULT   # ключ → пусто (ок) или текст проблемы
 chk() { RESULT[$1]="$2"; }   # chk <ключ> "<проблема или пусто>"

@@ -11,7 +11,7 @@ const W = {
     exit: {name: 'eu', host: '', rootPassword: '', role: 'exit', ok: false, keyed: false, via: '', viaName: ''},
     portable: false, telegramToken: '', telegramAdmins: '', mtproxyToken: '',
     exitIPv6: '', realityServerName: '', realityPort: '',
-    domain: '', hasDomain: true, dns: {}, created: false,
+    domain: '', hasDomain: true, apexSite: false, cfToken: '', cfZone: '', dns: {}, created: false,
     choices: {},                                    // модуль → включён (только то, что меняли)
     pre: {tunnel: 'es', sub: 'ru', exit: 'en', web: 'web'},     // поддомены по умолчанию
 };
@@ -91,6 +91,7 @@ function setup() {
     const d = W.hasDomain ? W.domain : '';
     return {
         topology: W.topology, entry: {...W.entry, role: solo() ? 'solo' : 'entry'}, exit: W.exit, domain: d,
+        apexSite: W.apexSite, cloudflareToken: d && W.cfZone === d ? W.cfToken : '',
         tunnelName: d ? `${W.pre.tunnel}.${d}` : '', subName: d ? `${W.pre.sub}.${d}` : '',
         portable: W.portable, telegramToken: W.telegramToken, telegramAdmins: W.telegramAdmins,
         mtproxyToken: W.mtproxyToken, webName: d && W.pre.web ? `${W.pre.web}.${d}` : '',
@@ -241,6 +242,7 @@ function serverStep(key) {
 function domainStep() {
     const d = el('input', {value: W.domain, placeholder: 'example.org'});
     const has = el('input', {type: 'checkbox'}); has.checked = W.hasDomain;
+    const apex = el('input', {type: 'checkbox'}); apex.checked = W.apexSite;
     const table = el('div', {});
     const go = el('button', {}, 'Дальше');
     // поддомены можно переназвать (например, если es/ru/en в домене уже заняты)
@@ -257,6 +259,7 @@ function domainStep() {
         const out = [[`${p('tunnel')}.${x}`, W.entry.host, 'туннели: hysteria2, XHTTP, PQ'],
             [`${p('sub')}.${x}`, W.entry.host, 'подписки и маска прокси Telegram']];
         if (p('web')) out.push([`${p('web')}.${x}`, W.entry.host, 'WEB Proxy MTProxyL']);
+        if (apex.checked) out.push([x, W.entry.host, 'витрина корневого домена']);
         if (!solo()) out.push([`${p('exit')}.${x}`, W.exit.host, 'витрина выхода']);
         return out;
     };
@@ -288,6 +291,8 @@ function domainStep() {
     };
     // Cloudflare: создать недостающие записи по токену (только создаёт, чужое не трогает)
     const cfToken = el('input', {type: 'password', autocomplete: 'off', placeholder: 'токен API Cloudflare', style: 'flex:1'});
+    const cfKeep = el('input', {type: 'checkbox'}); cfKeep.checked = !!W.cfToken;
+    cfKeep.addEventListener('change', () => { if (!cfKeep.checked) { W.cfToken = ''; W.cfZone = ''; } });
     const cfOut = el('div', {});
     const cfBlock = (merged) => {
         const btn = el('button', {class: 'ghost'}, 'Создать через Cloudflare');
@@ -297,6 +302,7 @@ function domainStep() {
             for (const [n, ip] of merged) want[n] = ip;
             try {
                 const recs = await WCloudflare(cfToken.value, d.value.trim().toLowerCase(), want);
+                if (cfKeep.checked) { W.cfToken = cfToken.value.trim(); W.cfZone = d.value.trim().toLowerCase(); }
                 const word = {created: '✓ создана', exists: '✓ уже есть', conflict: '✗ конфликт'};
                 cfOut.replaceChildren(el('ul', {class: 'verdict'}, recs.map((r) =>
                     el('li', {class: r.status === 'conflict' ? 'fail' : 'ok'}, `${word[r.status]}: ${r.name}${r.problem ? ' — ' + r.problem : ''}`))));
@@ -309,8 +315,9 @@ function domainStep() {
         });
         return el('details', {class: 'cf'},
             el('summary', {}, 'Домен в Cloudflare? Создать записи автоматически'),
-            el('p', {class: 'muted small'}, 'Cloudflare → My Profile → API Tokens → Create Token → шаблон «Edit zone DNS» → Zone Resources: только этот домен. Токен используется один раз и не сохраняется. Существующие записи не меняются.'),
-            el('div', {class: 'row'}, cfToken, btn), cfOut);
+            el('p', {class: 'muted small'}, 'Для API-токена выберите шаблон Edit zone DNS и ограничьте его этим доменом. Мастер создаёт отсутствующие записи.'),
+            el('div', {class: 'row'}, cfToken, btn),
+            el('label', {class: 'check'}, cfKeep, 'Сохранить токен в хранилище и передать на узлы для переезда'), cfOut);
     };
     const checkDNS = async () => {
         W.domain = d.value.trim().toLowerCase();
@@ -319,14 +326,16 @@ function domainStep() {
             draw();
         }
     };
-    d.addEventListener('change', () => { W.domain = d.value.trim().toLowerCase(); W.dns = {}; draw(); });
+    d.addEventListener('change', () => { W.domain = d.value.trim().toLowerCase(); W.cfToken = ''; W.cfZone = ''; cfKeep.checked = false; W.dns = {}; draw(); });
     has.addEventListener('change', () => { W.hasDomain = has.checked; draw(); });
+    apex.addEventListener('change', () => { W.apexSite = apex.checked; draw(); });
     go.addEventListener('click', () => { W.domain = has.checked ? d.value.trim().toLowerCase() : ''; next(); });
     draw();
     return el('div', {class: 'card'},
         el('h3', {}, 'Домен'),
         el('p', {class: 'muted'}, 'Домен нужен, чтобы сервер выглядел обычным сайтом: на нём держатся подписка, VLESS, Hysteria2 и маска прокси Telegram. Подойдёт любой недорогой.'),
         el('label', {class: 'check'}, has, 'У меня есть домен'),
+        el('label', {class: 'check'}, apex, 'Добавить витрину на корневой домен'),
         el('div', {class: 'form'}, el('label', {}, 'Домен', d),
             el('label', {}, 'Поддомен туннелей', pre.tunnel),
             el('label', {}, 'Поддомен подписок', pre.sub),
@@ -438,6 +447,7 @@ function deployStep() {
             if (!W.created) {
                 await WCreate(setup());
                 W.telegramToken = ''; W.telegramAdmins = ''; W.mtproxyToken = '';
+                W.cfToken = ''; W.cfZone = '';
                 W.created = true;
             }
             const plan = (await WPlan()).filter((s) => !(s.skip && (s.reason === 'не нужен' || s.reason === 'не выбран')));

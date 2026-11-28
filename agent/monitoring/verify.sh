@@ -8,3 +8,4 @@ systemctl is-enabled -q vpnkit-watch.timer || die "таймер не включ�
 
 systemctl is-enabled -q vpnkit-load.timer || die "таймер нагрузки не включён"
 /usr/local/sbin/vpnkit-load || die "сбор нагрузки не выполнен"
+[ "${VK_ROLE:?}" != exit ] || systemctl is-enabled -q vpnkit-conntrack.timer || die "таймер conntrack не включён"

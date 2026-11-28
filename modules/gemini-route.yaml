@@ -1,0 +1,34 @@
+name: gemini-route
+doc: docs/20-server-modules/gemini-route.md
+roles: [entry, exit]
+topology: [cascade]
+requires: [cascade-awg0]
+requires_if:
+  entry: [xray, split-routing]
+conflicts: []
+resources: {ram_mb: 0, disk_mb: 1}
+params:
+- {name: socks_port, type: port, default: 10866}
+- {name: fake_dns_ip, type: string, default: 10.9.255.1}
+- {name: fake_dns_port, type: port, default: 10867}
+secrets: []
+ports: []
+nft: {}
+ip_rules: []
+units: [vpnkit-gemini-lo.service, vpnkit-gemini.service, vpnkit-gemini-rules.timer]
+files: [/etc/vpnkit/gemini-route.env, /etc/vpnkit/gemini.json, /etc/dnsmasq.d/40-vpnkit-gemini.conf]
+versions: {}
+health: []
+steps:
+  preflight: agent/gemini-route/preflight.sh
+  install: agent/gemini-route/install.sh
+  verify: agent/gemini-route/verify.sh
+  rollback: agent/gemini-route/rollback.sh
+catalog:
+  group: extra
+  order: 72
+  default: false
+  place: {cascade: [exit, entry]}
+  title: Gemini через IPv6 выхода
+  what: Направляет только Gemini через закрытый SOCKS awg0
+  why: Gemini получает IPv6-адрес выхода; остальные сервисы не становятся прокси.

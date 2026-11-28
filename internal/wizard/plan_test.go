@@ -219,12 +219,17 @@ func TestPortableCascadePlan(t *testing.T) {
 	requiredOrder := [][2]string{
 		{"x:nginx-tls", "x:cascade-awg0"},
 		{"x:cascade-awg0", "x:exit-socks"},
+		{"x:exit-socks", "e:public-socks"},
+		{"e:xray", "e:gemini-route"},
+		{"x:gemini-route", "e:gemini-route"},
 		{"e:client-awg", "e:client-awg-legacy"},
 		{"e:split-routing", "e:csqtt"},
 		{"e:split-routing", "e:aivpn"},
 		{"e:hysteria2", "e:subscriptions"},
 		{"e:vpn-bot", "e:vpn-panel"},
 		{"e:vpn-panel", "e:backup"},
+		{"e:monitoring", "e:autoupdate"},
+		{"e:autoupdate", "e:backup"},
 	}
 	for _, pair := range requiredOrder {
 		before, after := -1, -1

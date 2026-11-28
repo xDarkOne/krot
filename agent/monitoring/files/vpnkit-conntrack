@@ -1,0 +1,141 @@
+#!/usr/bin/python3
+"""Connection-tracking pressure monitor for vpnkit exit nodes."""
+import argparse
+import json
+import subprocess
+import time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+STATE_DIR = Path("/var/lib/vpnkit-conntrack")
+SYSCTL_DIR = Path("/proc/sys/net/netfilter")
+WARN_PERCENT = 70
+RECOVER_PERCENT = 60
+BURST_PERCENT = 10
+BURST_SECONDS = 45
+SNAPSHOT_INTERVAL = 60
+SNAPSHOT_AGE = 7 * 86400
+MAX_SNAPSHOTS = 64
+
+
+def occupancy():
+    return tuple(
+        int((SYSCTL_DIR / f"nf_conntrack_{name}").read_text())
+        for name in ("count", "max")
+    )
+
+
+def snapshot():
+    protocols = Counter()
+    ports = Counter()
+    tcp_states = Counter()
+    result = subprocess.run(
+        ["/usr/sbin/conntrack", "-L", "-o", "extended"],
+        capture_output=True, text=True, timeout=5, check=True,
+    )
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) < 6 or fields[0] not in ("ipv4", "ipv6"):
+            continue
+        family, _, protocol, _, _, *details = fields
+        protocols[f"{family}/{protocol}"] += 1
+        if protocol == "tcp" and details[0].isupper():
+            tcp_states[details[0]] += 1
+        if protocol in ("tcp", "udp", "sctp", "dccp"):
+            port = next((part.removeprefix("dport=") for part in details if part.startswith("dport=")), "")
+            if port.isdecimal():
+                ports[f"{protocol}/{port}"] += 1
+    return {
+        "entries_dumped": sum(protocols.values()),
+        "by_family_protocol": dict(protocols),
+        "top_original_destination_ports": dict(ports.most_common(30)),
+        "tcp_states": dict(tcp_states),
+    }
+
+
+def write_json(path, data):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def monitor():
+    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    now = int(time.time())
+    count, limit = occupancy()
+    if limit <= 0:
+        raise RuntimeError("nf_conntrack_max must be positive")
+    state_path = STATE_DIR / "state.json"
+    try:
+        state = json.loads(state_path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        state = {}
+
+    history = [
+        (ts, value) for ts, value in state.get("history", [])
+        if isinstance(ts, int) and isinstance(value, int) and 0 < now - ts <= BURST_SECONDS
+    ]
+    growth = count - min((value for _, value in history), default=count)
+    high = state.get("high", False)
+    percent = count * 100 / limit
+    crossed_high = not high and percent >= WARN_PERCENT
+    if crossed_high:
+        high = True
+    elif percent <= RECOVER_PERCENT:
+        high = False
+    burst = growth * 100 >= limit * BURST_PERCENT
+    history.append((now, count))
+    state.update(history=history, high=high)
+
+    if (crossed_high or burst) and now - state.get("last_snapshot", 0) >= SNAPSHOT_INTERVAL:
+        reasons = [label for condition, label in ((crossed_high, "high"), (burst, "burst")) if condition]
+        data = {
+            "timestamp": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            "triggers": reasons,
+            "conntrack_count": count,
+            "conntrack_max": limit,
+            "growth_in_window": growth,
+        }
+        try:
+            data.update(snapshot())
+        except (OSError, subprocess.SubprocessError) as error:
+            data["snapshot_error"] = type(error).__name__
+            print(f"conntrack snapshot failed: {type(error).__name__}", flush=True)
+        else:
+            state["last_snapshot"] = now
+        stamp = datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        write_json(STATE_DIR / f"snapshot-{stamp}.json", data)
+        print(f"conntrack snapshot {stamp}: {count}/{limit}, triggers={','.join(reasons)}", flush=True)
+
+    files = sorted(STATE_DIR.glob("snapshot-*.json"), reverse=True)
+    for index, path in enumerate(files):
+        if index >= MAX_SNAPSHOTS or now - path.stat().st_mtime > SNAPSHOT_AGE:
+            path.unlink()
+
+    alerted = state.get("alerted", False)
+    if high != alerted and now - state.get("last_attempt", 0) >= SNAPSHOT_INTERVAL:
+        state["last_attempt"] = now
+        write_json(state_path, state)
+        try:
+            subprocess.run(
+                ["/usr/local/sbin/vpnkit-watch.sh", "--notify-conntrack",
+                 "high" if high else "recovered", str(count), str(limit)],
+                timeout=25, check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"conntrack Telegram notification failed: {type(error).__name__}", flush=True)
+        else:
+            state.update(alerted=high, last_attempt=0)
+            print(f"conntrack {'high' if high else 'recovered'} notice sent: {count}/{limit}", flush=True)
+    write_json(state_path, state)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--snapshot", action="store_true", help="print aggregate diagnostics")
+    args = parser.parse_args()
+    if args.snapshot:
+        print(json.dumps(snapshot(), ensure_ascii=False, indent=2))
+    else:
+        monitor()

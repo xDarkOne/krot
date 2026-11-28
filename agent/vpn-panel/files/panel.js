@@ -45,6 +45,28 @@ function show(card) {
     const name = card.name;
     detail.hidden = false;
     detail.replaceChildren(node('h2', name));
+    detail.append(node('p', card.disabled ? 'Профиль отключён: ссылки и доступ отозваны.' : 'Профиль включён.'));
+    if (card.awg_external) detail.append(node('p', 'Внешний профиль AmneziaWG управляется вне панели и не отключается здесь.'));
+    detail.append(button(card.disabled ? 'Включить профиль' : 'Отключить профиль', async () => {
+        show(await api(card.disabled ? 'enable' : 'disable', {name}));
+        await list();
+    }));
+    const meta = node('div');
+    const owner = node('input'); owner.placeholder = 'Владелец'; owner.maxLength = 80; owner.value = card.owner || '';
+    const device = node('input'); device.placeholder = 'Устройство'; device.maxLength = 80; device.value = card.device || '';
+    meta.append(owner, device, button('Сохранить владельца и устройство', async () => {
+        show(await api('meta', {name, owner: owner.value, device: device.value}));
+    }));
+    detail.append(meta);
+    if (card.disabled) return;
+    if (card.awg_limit) {
+        const limits = node('div');
+        const down = node('input'); down.type = 'number'; down.min = 0; down.max = 100000; down.step = 'any'; down.value = card.awg_limit.down;
+        const up = node('input'); up.type = 'number'; up.min = 0; up.max = 100000; up.step = 'any'; up.value = card.awg_limit.up;
+        limits.append(node('p', 'Лимит AmneziaWG, Мбит/с (0 — без ограничения)'), down, up,
+            button('Сохранить лимит', async () => show(await api('limit', {name, down: down.valueAsNumber, up: up.valueAsNumber}))));
+        detail.append(limits);
+    }
     if (Number.isFinite(card.traffic_24h)) {
         const mb = (card.traffic_24h / 1000000).toLocaleString('ru-RU', {maximumFractionDigits: 2});
         detail.append(node('p', `Трафик за сутки: ${mb} МБ`));

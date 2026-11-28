@@ -10,6 +10,7 @@ import datetime
 import glob
 import hashlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -30,6 +31,13 @@ from contextlib import closing
 ENV = "/etc/vpnkit/alert.env"
 GEN = "/usr/local/sbin/vpnkit-gen.py"
 STATS_DB = "/var/lib/vpnkit/stats.db"
+PANEL_DB = "/var/lib/vpnkit/panel.db"
+LIMITS = "/usr/local/sbin/vpnkit-client-limits"
+USERS = "/etc/vpnkit/users.json"
+AUTOUPDATE = "/usr/local/sbin/autoupdate"
+ROUTES = "/usr/local/sbin/vpnkit-routes"
+ROLLBACK_COMPONENTS = {"xray", "singbox", "aivpn"}
+ROUTE_DOMAIN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$", re.I)
 AIVPN = "/usr/local/bin/aivpn-server"
 AIVPN_CONFIG = "/etc/aivpn/server.json"
 CSQTT_ENV = "/etc/csqtt/csqtt.env"
@@ -354,6 +362,20 @@ def card_text(name):
         return out, None
     c = json.loads(out)
     lines = [f"Клиент {name}"]
+    owner, device = profile_meta(name)
+    if owner:
+        lines.append(f"Владелец: {owner}")
+    if device:
+        lines.append(f"Устройство: {device}")
+    if c.get("awg_managed"):
+        limit = awg_limit(name)
+        if limit:
+            lines.append(f"Лимит AWG: ↓ {limit['down']:g} / ↑ {limit['up']:g} Мбит/с (0 — без ограничения)")
+    if c.get("disabled"):
+        lines += ["", "⛔ Профиль отключён: ссылки и доступ отозваны."]
+        if c.get("awg_external"):
+            lines.append("Внешний профиль AmneziaWG управляется вне Крота и не отключается здесь.")
+        return "\n".join(lines), c
     if c.get("compat_url"):
         lines += ["", "Единая подписка INCY с AmneziaWG:", c["sub_url"],
                   "", "Подписка без AWG:", c["compat_url"]]
@@ -366,6 +388,28 @@ def card_text(name):
     for k, v in (c.get("routing") or {}).items():
         lines.append(f"Маршруты {k}: {v}")
     return "\n".join(lines), c
+
+
+def profile_meta(name):
+    """Optional panel metadata; absence of the panel database is normal."""
+    try:
+        profile = json.load(open(USERS))["clients"][name]["uuid"]
+        with closing(sqlite3.connect(f"file:{PANEL_DB}?mode=ro", uri=True, timeout=2)) as db:
+            row = db.execute("SELECT owner,device FROM profile_meta WHERE profile=?", (profile,)).fetchone()
+    except (OSError, KeyError, ValueError, TypeError, sqlite3.Error):
+        return "", ""
+    return row if row else ("", "")
+
+
+def awg_limit(name):
+    try:
+        rc, raw = run([LIMITS, "show", name], timeout=30)
+        value = json.loads(raw)
+        if rc == 0 and value.get("name") == name and all(type(value.get(k)) in (int, float) and value[k] >= 0 for k in ("down", "up")):
+            return value
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
 
 
 def button(text, callback, style=None):
@@ -382,10 +426,71 @@ def menu(section=None, days=7):
                  for period, label in PERIODS.items()],
                 [button("↻ Обновить", f"st:{days}"), button("Профили AWG", f"sd:{days}")]]
     elif section == "status":
-        rows = [[button("↻ Обновить", "status"), button("Подробности", "status:details")]]
+        rows = [[button("↻ Обновить", "status"), button("Подробности", "status:details")],
+                [button("Обновления", "updates"), button("Маршруты", "routes")]]
         if os.access("/usr/local/sbin/vpnkit-versions", os.X_OK):
             rows.append([button("Версии компонентов", "status:versions")])
     return {"inline_keyboard": rows + [nav]}
+
+
+def update_status():
+    rc, raw = run([AUTOUPDATE, "status", "--json"], timeout=30)
+    if rc:
+        return None
+    try:
+        status = json.loads(raw)
+        if not isinstance(status.get("paused"), bool) or not isinstance(status.get("versions"), dict):
+            return None
+        return status
+    except (TypeError, ValueError):
+        return None
+
+
+def update_text(status):
+    lines = ["Автообновления: " + ("приостановлены" if status["paused"] else "включены")]
+    versions = status.get("versions", {})
+    for name, data in sorted(versions.items()):
+        if isinstance(data, dict) and isinstance(data.get("installed"), str):
+            lines.append(f"{name}: {data['installed']}")
+    if status.get("trial"):
+        lines.append("Пробная загрузка ядра ожидает проверки.")
+    events = status.get("events", [])
+    if events and isinstance(events[-1], dict):
+        message = events[-1].get("text") or events[-1].get("message") or events[-1].get("event")
+        if isinstance(message, str):
+            lines.append("Последнее: " + message[:180])
+    return "\n".join(lines)
+
+
+def route_value(value):
+    value = value.strip().rstrip(".")
+    try:
+        network = ipaddress.IPv4Network(value, strict=False)
+        if network.prefixlen == 0:
+            raise ValueError
+        return str(network)
+    except ipaddress.AddressValueError:
+        domain = value.encode("idna").decode("ascii").lower()
+        if not ROUTE_DOMAIN.fullmatch(domain) or len(domain) > 253:
+            raise ValueError("route")
+        return domain
+
+
+def routes_view():
+    rc, raw = run([ROUTES, "list"], timeout=30)
+    try:
+        data = json.loads(raw)
+        domains, networks = data["domains"], data["networks"]
+        if rc or not all(isinstance(values, list) and all(isinstance(v, str) for v in values)
+                         for values in (domains, networks)):
+            raise ValueError
+    except (TypeError, ValueError, KeyError):
+        return "Пользовательские маршруты недоступны."
+    body = ["Пользовательские маршруты"]
+    if domains: body.append("Домены: " + ", ".join(domains))
+    if networks: body.append("Сети: " + ", ".join(networks))
+    if len(body) == 1: body.append("Нет правил.")
+    return "\n".join(body)[:3800]
 
 
 def clients_view():
@@ -618,6 +723,45 @@ def on_callback(cb):
     elif data == "status:versions":
         rc, out = run(["/usr/local/sbin/vpnkit-versions"])
         send(chat, out[:3800] if rc == 0 and out else "Не удалось получить версии компонентов.", menu("status"))
+    elif data == "updates":
+        status = update_status()
+        if not status:
+            send(chat, "Статус автообновлений недоступен.", menu("status"))
+            return
+        toggle = "resume" if status["paused"] else "pause"
+        send(chat, update_text(status), {"inline_keyboard": [
+            [button("Возобновить" if status["paused"] else "Приостановить", f"up:{toggle}")],
+            [button("Откат Xray", "ur:xray", "danger"), button("Откат sing-box", "ur:singbox", "danger")],
+            [button("Откат AIVPN", "ur:aivpn", "danger")], [button("← Состояние", "status")]]})
+    elif data.startswith("up:"):
+        action = data[3:]
+        if action not in {"pause", "resume"}:
+            return
+        rc, _ = run([AUTOUPDATE, action], timeout=30)
+        status = update_status()
+        send(chat, update_text(status) if rc == 0 and status else "Команда автообновлений не подтверждена.", menu("status"))
+    elif data.startswith("ur:"):
+        component = data[3:]
+        if component not in ROLLBACK_COMPONENTS:
+            return
+        send(chat, f"Откатить {component}? Будет восстановлена предыдущая версия и перезапущены её службы.",
+             {"inline_keyboard": [[button("Да, выполнить откат", f"UR:{component}", "danger"),
+                                    button("Отмена", "updates")]]})
+    elif data.startswith("UR:"):
+        component = data[3:]
+        if component not in ROLLBACK_COMPONENTS:
+            return
+        # A transient systemd scope isolates the maintenance work from the bot service.
+        rc, out = run(["systemd-run", "--quiet", "--wait", "--collect", f"--unit=vpnkit-rollback-{component}",
+                       AUTOUPDATE, "rollback", component], timeout=240)
+        send(chat, (f"Откат {component} выполнен." if rc == 0 else
+                    f"Откат {component} не подтверждён: {out[:300]}"), menu("status"))
+    elif data == "routes":
+        send(chat, routes_view(), {"inline_keyboard": [
+            [button("Добавить", "rt:add"), button("Удалить", "rt:del")], [button("← Состояние", "status")]]})
+    elif data in {"rt:add", "rt:del"}:
+        prompt = "Правило маршрута для добавления (домен или IPv4-сеть):" if data == "rt:add" else "Правило маршрута для удаления (домен или IPv4-сеть):"
+        send(chat, prompt, {"force_reply": True})
     elif data == "clients":
         send(chat, *clients_view())
     elif data in {f"st:{period}" for period in PERIODS}:
@@ -659,11 +803,27 @@ def on_callback(cb):
         send(chat, prompt + " (латиница, цифры, . _ -):", {"force_reply": True})
     elif data.startswith("c:"):
         name = data[2:]
-        text, _ = card_text(name)
-        rows = [[button("🗑 Удалить", f"d:{name}", "danger"), button("← Клиенты", "clients")]]
+        text, card = card_text(name)
+        rows = [[button("▶️ Включить" if card and card.get("disabled") else "⏸ Отключить", f"v:{name}"),
+                 button("🗑 Удалить", f"d:{name}", "danger")], [button("← Клиенты", "clients")]]
         if os.path.isfile("/etc/vpnkit/mtproxy.env"):
             rows.insert(0, [button("Прокси Telegram", f"tg:{name}")])
         send(chat, text, {"inline_keyboard": rows})
+    elif data.startswith("v:"):
+        name = data[2:]
+        if not NAME_RE.fullmatch(name):
+            return
+        text, card = card_text(name)
+        if card is None:
+            send(chat, text, menu("clients"))
+            return
+        action = "enable" if card.get("disabled") else "disable"
+        rc, out = run([GEN, action, name], timeout=150)
+        if rc:
+            send(chat, "Не удалось изменить состояние профиля. Проверьте состояние модулей.", menu("clients"))
+            return
+        text, _ = card_text(name)
+        send(chat, text, {"inline_keyboard": [[button("← Клиент", f"c:{name}")]]})
     elif data.startswith("tg:"):
         if chat <= 0 or cb["from"]["id"] != chat:
             send(chat, "Управление прокси доступно в личном чате.")
@@ -721,6 +881,16 @@ def on_message(m):
     chat = m["chat"]["id"]
     text = (m.get("text") or "").strip()
     reply = (m.get("reply_to_message") or {}).get("text", "")
+    if reply in ("Правило маршрута для добавления (домен или IPv4-сеть):", "Правило маршрута для удаления (домен или IPv4-сеть):"):
+        try:
+            value = route_value(text)
+        except (UnicodeError, ValueError):
+            send(chat, "Укажите домен или IPv4-сеть (не 0.0.0.0/0).", menu("status"))
+            return
+        action = "add" if reply.startswith("Правило маршрута для добавления") else "del"
+        rc, _ = run([ROUTES, action, value], timeout=120)
+        send(chat, routes_view() if rc == 0 else "Правило маршрутизации не применено.", menu("status"))
+        return
     if reply == "Имя нового клиента CSQTT:":
         if chat <= 0 or m.get("from", {}).get("id") != chat:
             return

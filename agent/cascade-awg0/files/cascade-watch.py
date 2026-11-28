@@ -2,6 +2,7 @@
 """Select the transport to the exit and update the entry's policy route."""
 
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import socket
 import subprocess
@@ -10,6 +11,7 @@ import time
 
 
 INTERVAL = 10
+ENDPOINT_LOCK = "/run/vpnkit-awg-endpoint.lock"
 FAIL_TO_SWITCH = 3
 OK_TO_RETURN = 8
 BACKUP_FAIL_TO_RETURN = 2
@@ -108,6 +110,14 @@ class Watch:
         return ping("awg0", self.tunnel_ip) or https_probe("awg0", self.host)
 
     def set_family(self, v6):
+        with open(ENDPOINT_LOCK, "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return False
+            return self.set_endpoint(v6)
+
+    def set_endpoint(self, v6):
         wanted = self.alternate if v6 else self.primary
         previous = self.current_endpoint()
         if not wanted or not previous or previous == "(none)":

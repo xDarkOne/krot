@@ -73,6 +73,7 @@ const usage = `krot (Крот) — развёртывание и обслужи�
   clients add|show|del <узел> <имя> --tg   пользователь Telegram-прокси (MTProxy): ссылка и QR
   clients list <узел> --tg
   clients resync <узел> [--iface awg2]  вернуть пиры AWG из хранилища (сервер заменён, конфиг потерян)
+  socks <вход>          адрес, порт и пароль публичного SOCKS5 из хранилища
 
 Обслуживание:
   status <узел|all>     сводка: система, модули установщика, итог проверок мониторинга
@@ -157,6 +158,27 @@ func main() {
 	case "deploy":
 		invPathGlobal = *invPath
 		deployCmd(ctx, mustInv(*invPath), rest)
+	case "socks":
+		if len(rest) != 1 {
+			die("socks <вход>")
+		}
+		inv := mustInv(*invPath)
+		n, err := inv.Node(rest[0])
+		if err != nil {
+			die("%v", err)
+		}
+		if !wizard.Select(inv.Topo(), n)["public-socks"].On {
+			die("на узле %s не включён public-socks", n.Name)
+		}
+		p, err := modexec.PublicSocksParams(inv, n)
+		if err != nil {
+			die("%v", err)
+		}
+		password, _ := openSecrets(*invPath).Get(modexec.ExitSocksPasswordKey(p["EXIT_NODE"]))
+		if password == "" {
+			die("пароль SOCKS5 ещё не создан, запустите deploy")
+		}
+		fmt.Printf("%s\nЛогин: krot-socks\nПароль: %s\n", net.JoinHostPort(n.Host, p["PORT"]), password)
 	case "update":
 		invPathGlobal = *invPath
 		updateCmd(ctx, mustInv(*invPath), rest)

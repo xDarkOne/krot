@@ -63,12 +63,13 @@ def _direct(tok, method, path, body):
 def _via_iface(tok, method, path, body):
     cmd = [
         "curl", "-s", "-m", "20", "--interface", IFACE, "-X", method,
-        "-H", "Authorization: Bearer " + tok,
+        "-H", "@-",
         "-H", "Content-Type: application/json",
     ]
     if body is not None:
         cmd += ["--data", json.dumps(body)]
-    out = subprocess.run(cmd + [API + path], capture_output=True, text=True, timeout=30).stdout
+    out = subprocess.run(cmd + [API + path], input="Authorization: Bearer " + tok + "\n",
+                         capture_output=True, text=True, timeout=30).stdout
     return json.loads(out)
 
 
@@ -105,7 +106,9 @@ def zone_id(c):
 
 def records(c, zid, **flt):
     q = "&".join(f"{k}={v}" for k, v in flt.items())
-    return call(c["TOKEN"], "GET", f"/zones/{zid}/dns_records?per_page=500" + ("&" + q if q else ""))["result"]
+    found = call(c["TOKEN"], "GET", f"/zones/{zid}/dns_records?per_page=500" + ("&" + q if q else ""))["result"]
+    allowed = set(c.get("MANAGED", "").split())
+    return [record for record in found if not allowed or record["name"] in allowed]
 
 
 def main(a):

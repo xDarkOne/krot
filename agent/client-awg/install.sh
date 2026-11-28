@@ -14,6 +14,11 @@ I=$VK_IFACE
 : "${VK_WG_TOOL:=awg}" "${VK_CONF_DIR:=/etc/amnezia/amneziawg}"
 conf=$VK_CONF_DIR/$I.conf
 pfx=${VK_NET#*/}
+if [ "$VK_WG_TOOL" = awg ]; then
+  [ -s "$VK_RUN/src/vpnkit-client-limits" ] || die "нет файла vpnkit-client-limits от пульта"
+  apt_install iproute2
+  put /usr/local/sbin/vpnkit-client-limits 755 < "$VK_RUN/src/vpnkit-client-limits"
+fi
 [ -e "$conf" ] || echo "$I" >> "$VK_RUN/created.list"
 
 # секция [Interface] — от пульта; пиры (клиенты) переносятся из текущего конфига как есть
@@ -25,6 +30,7 @@ iface=$(
   echo "MTU = $VK_MTU"
   echo "Table = off"
   echo "PrivateKey = $VK_PRIVATE"
+  [ "$VK_WG_TOOL" != awg ] || echo "PostUp = /usr/local/sbin/vpnkit-client-limits apply"
   [ -z "${VK_OBFS:-}" ] || printf '%s\n' "$VK_OBFS"
   if [ -n "${VK_HPK:-}" ]; then
     echo "HeaderProtectionKey = $VK_HPK"

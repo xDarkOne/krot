@@ -1,0 +1,24 @@
+name: public-socks
+doc: docs/20-server-modules/exit-socks.md
+roles: [entry]
+topology: [cascade]
+requires: [cascade-awg0]
+params:
+- {name: port, type: port, default: 37320}
+ports:
+- {proto: tcp, port: '{port}', expose: true, purpose: 'SOCKS5 с паролем через awg0'}
+files: [/etc/nftables.d/28-vpnkit-public-socks.nft]
+health:
+- {cmd: nft list table ip vpnkit_public_socks, expect: 'prerouting'}
+steps:
+  install: agent/public-socks/install.sh
+  verify: agent/public-socks/verify.sh
+  rollback: agent/public-socks/rollback.sh
+catalog:
+  group: extra
+  order: 37
+  default: false
+  place: {cascade: [entry]}
+  title: Публичный SOCKS5
+  what: Перенаправляет TCP-порт входа на Dante с паролем
+  why: Даёт самостоятельный SOCKS5-вход поверх основного межсерверного туннеля.

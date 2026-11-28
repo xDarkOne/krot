@@ -14,10 +14,10 @@ echo "$VK_RECIPIENT" | put /etc/vpnkit/backup.recipients 600
 # всё, чем управляет vpnkit; несуществующее скрипт пропускает
 paths="/etc/amnezia /etc/wireguard /etc/nftables.conf /etc/nftables.d /etc/dnsmasq.d /etc/systemd/system
 /etc/sysctl.d /etc/modules-load.d /etc/default/grub.d /etc/apt/apt.conf.d/20auto-upgrades /etc/ssh/sshd_config.d /root/.ssh /etc/fail2ban/jail.d /etc/vpnkit /var/lib/vpnkit
-/usr/local/sbin /usr/local/lib/vpnkit /usr/local/bin/xray /usr/local/bin/telemt /usr/local/bin/csqtt /usr/local/bin/aivpn-server /usr/local/share/xray /usr/bin/awg /usr/bin/awg-quick /usr/src/amneziawg-* /etc/letsencrypt /etc/nginx /usr/local/etc/xray /etc/xray /etc/sing-box
+/usr/local/sbin /usr/local/lib/vpnkit /usr/local/bin/xray /usr/local/bin/telemt /usr/local/bin/csqtt /usr/local/bin/aivpn-server /usr/local/share/xray /usr/bin/awg /usr/bin/awg-quick /usr/bin/sing-box /usr/src/amneziawg-* /etc/letsencrypt /etc/nginx /usr/local/etc/xray /etc/xray /etc/sing-box
 /var/www /etc/network/interfaces /etc/network/interfaces.d /etc/danted.conf /etc/warp-ru /var/lib/warp-ru /etc/aivpn /var/lib/aivpn/masks /etc/csqtt /etc/traffic-guard.exempt
 /etc/telemt /opt/mtproxyl /opt/mtproxyl-tgbot /opt/mtproxyl-zapret2 /usr/local/bin/mtproxyl-panel /etc/mtproxyl-panel /etc/mtproxyl-zapret2 /var/lib/mtproxyl-panel
-/etc/vpn-bot /var/lib/vpn-bot /var/lib/vpnkit-load /var/lib/cascade-watch /opt/vpn-bot.py /opt/vpn-stats.py /opt/vpn-panel /opt/vpn-panel.py $VK_EXTRA_PATHS"
+/etc/vpn-bot /var/lib/vpn-bot /var/lib/vpnkit-load /var/lib/vpnkit-conntrack /var/lib/cascade-watch /opt/vpn-bot.py /opt/vpn-stats.py /opt/vpn-panel /opt/vpn-panel.py $VK_EXTRA_PATHS"
 cat <<EOF | put /etc/vpnkit/backup.conf 600
 # vpnkit backup ($VK_NODE). Пишет пульт; описание полей — /usr/local/sbin/vpnkit-backup.sh
 NODE=$VK_NODE

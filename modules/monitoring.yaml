@@ -30,10 +30,16 @@ units:
 - vpnkit-watch.service
 - vpnkit-load.timer
 - vpnkit-load.service
+- vpnkit-conntrack.timer
+- vpnkit-conntrack.service
 files:
 - /usr/local/sbin/vpnkit-watch.sh
 - /usr/local/sbin/vpnkit-load
 - /usr/local/sbin/vpnkit-versions
+- /usr/local/sbin/vpnkit-conntrack
+- /etc/systemd/system/vpnkit-conntrack.service
+- /etc/systemd/system/vpnkit-conntrack.timer
+- /var/lib/vpnkit-conntrack/
 - /var/lib/vpnkit-load/
 - /etc/vpnkit/watch.conf
 - /etc/vpnkit/alert.env
@@ -43,6 +49,9 @@ health:
 - cmd: s=$(mktemp); WATCH_STATE=$s bash /usr/local/sbin/vpnkit-watch.sh | tail -1; rm -f $s
   expect: 'не прошло: 0'
 - cmd: systemctl is-enabled vpnkit-watch.timer
+  expect: enabled
+- node: exit
+  cmd: systemctl is-enabled vpnkit-conntrack.timer
   expect: enabled
 pitfalls: []
 steps:

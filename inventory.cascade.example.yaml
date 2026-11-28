@@ -23,6 +23,7 @@ nodes:
     modules:
       nginx-tls:
         names: [es.example.org, ru.example.org, web.example.org]
+        # Добавьте example.org в names и в DNS, если корневую витрину ведёт Крот.
         tunnel_name: es.example.org      # VLESS XHTTP (:443 через SNI) + Hysteria2 (UDP/443)
         # xhttp_port: 443                # по умолчанию 443 (можно сменить на 4443 при необходимости)
       subscriptions: {sub_name: ru.example.org}
@@ -35,6 +36,9 @@ nodes:
       csqtt: {enabled: true}
       vpn-bot: {enabled: true}         # токен и ID администратора задаются через krot alerts set
       vpn-panel: {enabled: true}
+      public-socks: {enabled: true, port: 37320}
+      autoupdate: {enabled: true, kernel_trial: true}
+      gemini-route: {enabled: true}
       xray:
         socks_exit_domains: [gemini.google.com, aistudio.google.com, generativelanguage.googleapis.com, notebooklm.google.com, gemini.gstatic.com]
       # Дополнительные профили включаются по желанию:
@@ -57,3 +61,5 @@ nodes:
         reality_port: 24443              # TCP-порт резерва (отдельно от веб-витрины на 443)
       nginx-tls: {names: [en.example.org]}   # витрина выхода
       exit-socks: {enabled: true}
+      autoupdate: {enabled: true, kernel_trial: true}
+      gemini-route: {enabled: true}

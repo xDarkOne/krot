@@ -12,10 +12,13 @@ func TestCascadeWatchTransitions(t *testing.T) {
 	}
 	script := `
 import runpy
+import tempfile
 
 scope = runpy.run_path("cascade-awg0/files/cascade-watch.py")
 Watch = scope["Watch"]
 globals_ = Watch.check_route.__globals__
+temp = tempfile.TemporaryDirectory()
+globals_["ENDPOINT_LOCK"] = temp.name + "/endpoint.lock"
 globals_["https_probe"] = lambda interface, host: interface == "awg0"
 
 class Simulated(Watch):

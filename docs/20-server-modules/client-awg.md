@@ -54,6 +54,21 @@ ip route replace 10.9.2.0/24 dev awg2 table 200
 
 Если сервер заменён и конфиг потерян, `krot clients resync <узел>` возвращает пиры из хранилища.
 
+### Лимиты скорости устройств
+
+Только для клиентов AmneziaWG можно задать отдельные потолки скачивания и отдачи в Мбит/с:
+
+```bash
+vpnkit-client-limits set alice-phone 20 5  # download 20, upload 5 Mbit/s
+vpnkit-client-limits set alice-phone 0 5   # снять только download
+vpnkit-client-limits show alice-phone      # JSON: name, down, up
+vpnkit-client-limits apply                 # перечитать конфигурации и применить сохранённые лимиты
+```
+
+Состояние хранится независимо от профилей в `/var/lib/vpnkit/client-limits.json`. Ноль снимает соответствующее направление; два нуля удаляют лимит устройства. При запуске каждого управляемого входа AWG `PostUp` выполняет `apply`, поэтому лимиты переживают перезапуск интерфейса. Скрипт читает только конфигурации с меткой `# vpnkit client-awg <iface>` и сопоставляет устройства по `# name:`; VLESS и Hysteria2 он не затрагивает.
+
+Для скачивания используется собственный HTB qdisc vpnkit, для отдачи — ingress policing. Если на интерфейсе уже есть чужой root qdisc, скрипт завершится ошибкой, не заменяя его. Он снимает лишь qdisc со своим handle и свои зарезервированные ingress filters; ошибки `tc` не подавляются.
+
 ## Совместимость
 - AmneziaVPN ≥ 5.0.2 или клиенты AmneziaWG 3.1.
 - Роутеры OpenWrt с kmod AmneziaWG 3.1 принимают тот же профиль.

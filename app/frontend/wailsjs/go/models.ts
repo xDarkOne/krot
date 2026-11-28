@@ -434,6 +434,8 @@ export namespace main {
 	    entry: WServer;
 	    exit: WServer;
 	    domain: string;
+	    apexSite: boolean;
+	    cloudflareToken: string;
 	    tunnelName: string;
 	    subName: string;
 	    exitName: string;
@@ -458,6 +460,8 @@ export namespace main {
 	        this.entry = this.convertValues(source["entry"], WServer);
 	        this.exit = this.convertValues(source["exit"], WServer);
 	        this.domain = source["domain"];
+	        this.apexSite = source["apexSite"];
+	        this.cloudflareToken = source["cloudflareToken"];
 	        this.tunnelName = source["tunnelName"];
 	        this.subName = source["subName"];
 	        this.exitName = source["exitName"];

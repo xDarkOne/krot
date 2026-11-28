@@ -30,6 +30,7 @@ IMPORT = re.compile(r"/g/([a-f0-9]{32})/incy")
 FEED = re.compile(r"/u/([a-f0-9]{32})(?:\.vpnuri)?")
 DEVICE = re.compile(r"[a-f0-9]{32}")
 MAX_AGE = 3600
+LIMITS = "/usr/local/sbin/vpnkit-client-limits"
 
 
 def settings():
@@ -73,6 +74,8 @@ def database():
           PRIMARY KEY (profile, identifier))""")
         conn.execute("""CREATE TABLE IF NOT EXISTS payment (
           profile TEXT PRIMARY KEY, day INTEGER, admin INTEGER, sent_month TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS profile_meta (
+          profile TEXT PRIMARY KEY, owner TEXT NOT NULL DEFAULT '', device TEXT NOT NULL DEFAULT '')""")
         yield conn
 
 
@@ -81,7 +84,7 @@ def clients():
 
 
 def command(action, name, expect_json=False):
-    if action not in ("add", "add-local-awg", "show", "del", "tg-add", "tg-show", "tg-del") or not NAME.fullmatch(name):
+    if action not in ("add", "add-local-awg", "show", "del", "disable", "enable", "tg-add", "tg-show", "tg-del") or not NAME.fullmatch(name):
         raise ValueError("Неверное имя или действие")
     result = subprocess.run([GEN, action, name], capture_output=True, text=True, timeout=150)
     if result.returncode:
@@ -111,7 +114,18 @@ def profile_card(name, profile):
             pass
     with database() as conn:
         row = conn.execute("SELECT day FROM payment WHERE profile=?", (profile,)).fetchone()
-        card.update(devices=user_devices(conn, profile), payment_day=row[0] if row else None)
+        meta = conn.execute("SELECT owner,device FROM profile_meta WHERE profile=?", (profile,)).fetchone()
+        card.update(devices=user_devices(conn, profile), payment_day=row[0] if row else None,
+                    owner=meta[0] if meta else "", device=meta[1] if meta else "")
+    if card.get("awg_managed"):
+        result = subprocess.run([LIMITS, "show", name], capture_output=True, text=True, timeout=30)
+        if result.returncode:
+            raise ValueError("Лимит AmneziaWG недоступен")
+        limit = json.loads(result.stdout)
+        if limit.get("name") != name or any(type(limit.get(k)) not in (int, float) or limit[k] < 0
+                                       for k in ("down", "up")):
+            raise ValueError("Неверный ответ лимитера AmneziaWG")
+        card["awg_limit"] = {"down": limit["down"], "up": limit["up"]}
     stats = ROOT / "stats.db"
     if stats.is_file():
         try:
@@ -264,6 +278,21 @@ class Handler(BaseHTTPRequestHandler):
         profile = profile_id(clients()[name])
         if action == "profile":
             return profile_card(name, profile)
+        if action in ("disable", "enable"):
+            command(action, name)
+            return profile_card(name, profile)
+        if action == "limit":
+            client = clients()[name]
+            if not client.get("amnezia", {}).get("local_public"):
+                raise ValueError("limit")
+            down, up = request.get("down"), request.get("up")
+            if (type(down) not in (int, float) or type(up) not in (int, float) or isinstance(down, bool) or isinstance(up, bool)
+                    or not 0 <= down <= 100000 or not 0 <= up <= 100000):
+                raise ValueError("limit")
+            result = subprocess.run([LIMITS, "set", name, str(down), str(up)], capture_output=True, text=True, timeout=60)
+            if result.returncode:
+                raise ValueError("Лимит AmneziaWG не применён")
+            return profile_card(name, profile)
         if action in ("tg-add", "tg-del"):
             command(action, name)
             return profile_card(name, profile)
@@ -290,6 +319,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(device, str) or not DEVICE.fullmatch(device):
                     raise ValueError("device")
                 conn.execute("DELETE FROM device WHERE profile=? AND identifier=?", (profile, device))
+            elif action == "meta":
+                owner, device = request.get("owner"), request.get("device")
+                if (not isinstance(owner, str) or not isinstance(device, str) or len(owner) > 80 or len(device) > 80
+                        or "\x00" in owner or "\x00" in device):
+                    raise ValueError("meta")
+                conn.execute("""INSERT INTO profile_meta(profile,owner,device) VALUES(?,?,?)
+                  ON CONFLICT(profile) DO UPDATE SET owner=excluded.owner,device=excluded.device""",
+                             (profile, owner.strip(), device.strip()))
             else:
                 raise ValueError("action")
         return profile_card(name, profile)

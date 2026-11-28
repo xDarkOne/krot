@@ -1,0 +1,23 @@
+name: autoupdate
+doc: docs/70-updates.md
+roles: [entry, exit]
+topology: [cascade]
+requires: [base-host, monitoring]
+params:
+- {name: kernel_trial, type: bool, default: false, note: Пробная загрузка ядра на VPS с GRUB}
+units: [autoupdate.service, autoupdate.timer, kernel-bootcheck.service]
+files: [/usr/local/sbin/autoupdate, /etc/vpnkit/autoupdate.json]
+health:
+- {cmd: systemctl is-enabled autoupdate.timer, expect: enabled}
+steps:
+  install: agent/autoupdate/install.sh
+  verify: agent/autoupdate/verify.sh
+  rollback: agent/autoupdate/rollback.sh
+catalog:
+  group: base
+  order: 145
+  default: false
+  place: {cascade: [exit, entry]}
+  title: Автообновления каскада
+  what: Обновления приложений, проверка служб и откат
+  why: Узлы выжидают после релиза и сохраняют предыдущие бинарники для отката.

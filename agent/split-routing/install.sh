@@ -70,14 +70,30 @@ cat <<'EOF' | put /usr/local/sbin/vpnkit-ru-nets.sh 755
 set -u
 CACHE=/var/lib/vpnkit/ru-nets.txt
 TMP=$(mktemp); trap 'rm -f "$TMP"' EXIT
-for u in https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone \
+exec 9>/run/vpnkit-ru-net-update.lock; flock 9
+if [ "${1:-}" != --cached ]; then
+ for u in https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone \
          https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt; do
   curl -sf --max-time 40 "$u" 2>/dev/null | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' > "$TMP"
-  [ "$(wc -l < "$TMP")" -gt 5000 ] && { mkdir -p /var/lib/vpnkit; cp "$TMP" "$CACHE"; src=$u; break; }
-done
+  if [ "$(wc -l < "$TMP")" -gt 5000 ]; then
+    mkdir -p /var/lib/vpnkit
+    cp "$TMP" "$CACHE.new" && mv "$CACHE.new" "$CACHE" || exit 1
+    src=$u
+    break
+  fi
+ done
+fi
 if [ "$(wc -l < "$TMP")" -le 5000 ]; then
-  [ -s "$CACHE" ] || { logger -t vpnkit-ru-nets "источники недоступны, кэша нет — набор не изменён"; exit 0; }
+  if [ ! -s "$CACHE" ]; then
+    logger -t vpnkit-ru-nets "источники недоступны, кэша нет — набор не изменён"
+    [ "${1:-}" != --cached ] && exit 0
+    exit 1
+  fi
   cp "$CACHE" "$TMP"; src="кэш $CACHE"
+fi
+if [ -s /etc/vpnkit/custom-routes.json ]; then
+  networks=$(python3 -c 'import ipaddress,json;print("\n".join(str(ipaddress.IPv4Network(n)) for n in json.load(open("/etc/vpnkit/custom-routes.json"))["networks"]))') || exit 1
+  if [ -n "$networks" ]; then printf '%s\n' "$networks" >> "$TMP"; fi
 fi
 printf '10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n127.0.0.0/8\n' >> "$TMP"
 { echo "flush set inet vpnkit_split ru_nets"; echo "add element inet vpnkit_split ru_nets {"; paste -sd, "$TMP"; echo "}"; } | nft -f - \
@@ -97,6 +113,7 @@ say "ru_nets: $(/usr/local/sbin/vpnkit-ru-nets.sh)"
 for f in vpnkit-ru-domains.sh vpnkit-ru-prune.py; do [ -s "$VK_RUN/src/$f" ] || die "нет файла $f от пульта"; done
 put /usr/local/sbin/vpnkit-ru-domains.sh 755 < "$VK_RUN/src/vpnkit-ru-domains.sh"
 put /usr/local/sbin/vpnkit-ru-prune.py 755 < "$VK_RUN/src/vpnkit-ru-prune.py"
+put /usr/local/sbin/vpnkit-routes 755 < "$VK_RUN/src/vpnkit-routes.py"
 printf 'RU_RESOLVER=%s\n' "$VK_RU_RESOLVER" | put /etc/vpnkit/split.conf 644
 printf '[Unit]\nDescription=vpnkit: российские домены из v2fly\nAfter=network-online.target nftables.service\nWants=network-online.target\n[Service]\nType=oneshot\nExecStart=/usr/local/sbin/vpnkit-ru-domains.sh\n' \
   | put /etc/systemd/system/vpnkit-ru-domains.service 644

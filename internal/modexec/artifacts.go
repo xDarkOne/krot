@@ -28,6 +28,26 @@ func artifacts(ctx context.Context, cl *remote.Client, module string, params map
 	if module == "aivpn" || module == "csqtt" {
 		return extraTransportArtifact(ctx, cl, module)
 	}
+	if module == "gemini-route" && params["SIDE"] == "server" {
+		r, err := cl.Run(ctx, "dpkg --print-architecture\n/usr/local/lib/vpnkit/gemini/xray version 2>/dev/null | awk 'NR==1{print $2}'\n")
+		if err != nil {
+			return nil, err
+		}
+		fields := strings.Fields(r.Stdout)
+		if r.Code != 0 || len(fields) == 0 {
+			return nil, fmt.Errorf("gemini-route: не удалось определить архитектуру")
+		}
+		asset := map[string]string{"amd64": "Xray-linux-64.zip", "arm64": "Xray-linux-arm64-v8a.zip"}[fields[0]]
+		if asset == "" {
+			return nil, fmt.Errorf("gemini-route: архитектура %s не поддерживается", fields[0])
+		}
+		if len(fields) > 1 && fields[1] == params["XRAY_VERSION"] {
+			return nil, nil
+		}
+		url := "https://github.com/XTLS/Xray-core/releases/download/v" + params["XRAY_VERSION"] + "/" + asset
+		a, err := downloadArtifact(ctx, "gemini-xray.zip", url, params["XRAY_SHA256_"+strings.ToUpper(fields[0])])
+		return []Artifact{a}, err
+	}
 	if module != "cascade-awg0" || (params["REALITY_NAME"] == "" && params["CASCADE_TLS_NAME"] == "") {
 		return nil, nil
 	}

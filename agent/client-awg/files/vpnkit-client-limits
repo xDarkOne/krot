@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Per-device bandwidth limits for vpnkit-managed AmneziaWG interfaces.
+
+Only configs written by client-awg are considered.  The state file has both
+user limits and the reserved ingress filter priorities needed to reconcile a
+later apply; clients and external callers use the command, not its internals.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+STATE = Path("/var/lib/vpnkit/client-limits.json")
+CONF_DIR = Path("/etc/amnezia/amneziawg")
+OWNED_ROOT = "1a2b:"
+INGRESS_PREF_BASE = 49152
+MARKER = re.compile(r"^# vpnkit client-awg ([A-Za-z0-9_.-]+)\s*$")
+
+
+def command(*args, capture=False):
+    result = subprocess.run(["tc", *args], text=True, capture_output=capture)
+    if result.returncode:
+        detail = result.stderr.strip() if capture else ""
+        raise RuntimeError(f"tc {' '.join(args)} failed" + (f": {detail}" if detail else ""))
+    return result.stdout if capture else ""
+
+
+def load_state():
+    try:
+        data = json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return {"limits": {}, "applied": {}}
+    except (OSError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"cannot read {STATE}: {type(error).__name__}") from error
+    if not isinstance(data, dict) or not isinstance(data.get("limits", {}), dict) or not isinstance(data.get("applied", {}), dict):
+        raise RuntimeError(f"invalid {STATE}")
+    return {"limits": data.get("limits", {}), "applied": data.get("applied", {})}
+
+
+def save_state(state):
+    STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".client-limits.", dir=STATE.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(state, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, STATE)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def rate(value):
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as error:
+        raise ValueError("speed must be a number") from error
+    if not math.isfinite(result) or result < 0:
+        raise ValueError("speed must be a finite non-negative number")
+    return result
+
+
+def peers(path):
+    """Return active {device name: IPv4 address} peers from one managed config."""
+    result, name = {}, None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        text = line.strip()
+        if text.startswith("# name:"):
+            name = text.split(":", 1)[1].strip()
+        elif text.startswith("AllowedIPs") and name:
+            address = text.split("=", 1)[1].split(",", 1)[0].strip().split("/", 1)[0]
+            if re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", address) and not name.startswith("~"):
+                result[name] = address
+            name = None
+    return result
+
+
+def managed_interfaces():
+    """Yield (interface, peer-name-to-IP) for configs written by client-awg."""
+    for path in sorted(CONF_DIR.glob("*.conf")):
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        if not lines:
+            continue
+        match = MARKER.fullmatch(lines[0].strip())
+        if not match or match.group(1) != path.stem:
+            continue
+        if not Path("/sys/class/net", path.stem).is_dir():
+            continue
+        yield path.stem, peers(path)
+
+
+def root_kind(interface):
+    output = command("qdisc", "show", "dev", interface, capture=True)
+    if re.search(rf"^qdisc htb {re.escape(OWNED_ROOT)} root\b", output, re.MULTILINE):
+        return "owned"
+    if re.search(r"^qdisc noqueue 0: root\b", output, re.MULTILINE):
+        return "default"
+    if not output.strip():
+        return "none"
+    return "foreign"
+
+
+def clear_owned_root(interface):
+    if root_kind(interface) == "owned":
+        command("qdisc", "del", "dev", interface, "root", "handle", OWNED_ROOT)
+
+
+def ensure_ingress(interface):
+    output = command("qdisc", "show", "dev", interface, capture=True)
+    if not re.search(r"^qdisc (?:ingress|clsact) ffff:", output, re.MULTILINE):
+        command("qdisc", "add", "dev", interface, "ingress")
+
+
+def delete_ingress_filters(interface, applied):
+    for pref in sorted({int(value) for value in applied.values()}):
+        command("filter", "del", "dev", interface, "parent", "ffff:", "protocol", "ip", "pref", str(pref), "u32")
+
+
+def apply():
+    state = load_state()
+    limits = {}
+    for name, value in state["limits"].items():
+        if not isinstance(value, dict):
+            continue
+        down, up = rate(value.get("down", 0)), rate(value.get("up", 0))
+        if down or up:
+            limits[name] = (down, up)
+
+    next_applied = {}
+    active = set()
+    for interface, peer_map in managed_interfaces():
+        active.add(interface)
+        wanted = [(name, peer_map[name], *limits[name]) for name in sorted(peer_map) if name in limits]
+        previous = state["applied"].get(interface, {})
+        if not isinstance(previous, dict):
+            previous = {}
+        if previous:
+            ensure_ingress(interface)
+            delete_ingress_filters(interface, previous)
+        clear_owned_root(interface)
+        if not wanted:
+            continue
+        kind = root_kind(interface)
+        if kind == "foreign":
+            raise RuntimeError(f"{interface}: root qdisc is not managed by vpnkit; refusing to replace it")
+        command("qdisc", "replace", "dev", interface, "root", "handle", OWNED_ROOT, "htb", "default", "0")
+        ensure_ingress(interface)
+        current = {}
+        for index, (name, address, down, up) in enumerate(wanted, start=10):
+            classid = f"1a2b:{index:x}"
+            pref = INGRESS_PREF_BASE + index
+            if down:
+                burst = max(int(down * 125000 * 0.05), 15000)
+                command("class", "add", "dev", interface, "parent", OWNED_ROOT, "classid", classid,
+                        "htb", "rate", f"{down:g}mbit", "ceil", f"{down:g}mbit", "burst", str(burst),
+                        "cburst", str(burst))
+                command("qdisc", "add", "dev", interface, "parent", classid, "handle", f"{index:x}:", "fq_codel")
+                command("filter", "add", "dev", interface, "parent", OWNED_ROOT, "protocol", "ip", "pref", str(index),
+                        "u32", "match", "ip", "dst", f"{address}/32", "flowid", classid)
+            if up:
+                current[name] = pref
+                burst = max(int(up * 125000 * 0.1), 32000)
+                command("filter", "add", "dev", interface, "parent", "ffff:", "protocol", "ip", "pref", str(pref),
+                        "u32", "match", "ip", "src", f"{address}/32", "police", "rate", f"{up:g}mbit",
+                        "burst", str(burst), "drop")
+        next_applied[interface] = current
+
+    # Interfaces that disappeared cannot be touched; retain no stale ownership
+    # metadata because a later re-created managed interface will be reconciled.
+    state["applied"] = next_applied
+    save_state(state)
+
+
+def set_limit(name, down, up):
+    if not name or len(name) > 128:
+        raise ValueError("name must be 1 to 128 characters")
+    state = load_state()
+    down, up = rate(down), rate(up)
+    if down or up:
+        state["limits"][name] = {"down": down, "up": up}
+    else:
+        state["limits"].pop(name, None)
+    save_state(state)
+    apply()
+
+
+def show(name):
+    value = load_state()["limits"].get(name, {})
+    print(json.dumps({"name": name, "down": rate(value.get("down", 0)), "up": rate(value.get("up", 0))}, ensure_ascii=False))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    subcommands = parser.add_subparsers(dest="command", required=True)
+    set_parser = subcommands.add_parser("set", help="set NAME DOWN_MBIT UP_MBIT; zero clears a direction")
+    set_parser.add_argument("name")
+    set_parser.add_argument("down")
+    set_parser.add_argument("up")
+    show_parser = subcommands.add_parser("show", help="print one device limit as JSON")
+    show_parser.add_argument("name")
+    subcommands.add_parser("apply", help="reconcile active managed AWG interfaces")
+    args = parser.parse_args()
+    try:
+        if args.command == "set":
+            set_limit(args.name, args.down, args.up)
+        elif args.command == "show":
+            show(args.name)
+        else:
+            apply()
+    except (RuntimeError, ValueError) as error:
+        print(f"vpnkit-client-limits: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

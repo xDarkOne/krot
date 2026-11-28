@@ -11,6 +11,9 @@ mkdir -p "$OUT"
 printf '# vpnkit subscriptions. Пишет пульт.\nSUB_NAME=%s\nOUTDIR=%s\nROUTING=%s\nROUTING_NAME=%s\n' \
   "$VK_SUB_NAME" "$OUT" "$VK_ROUTING" "$VK_ROUTING_NAME" | put /etc/vpnkit/sub.env 600
 snapshot "/etc/nginx/vpnkit.d/$VK_SUB_NAME-site-routing.conf"   # его пишет генератор
+snapshot "/etc/nginx/vpnkit.d/$VK_SUB_NAME-site-routing-header.conf"
+printf '# vpnkit: заголовок routing для подписок INCY. Пишет vpnkit-gen.py.\n' |
+  put "/etc/nginx/vpnkit.d/$VK_SUB_NAME-site-routing-header.conf" 644
 cat <<EOF | put "/etc/nginx/vpnkit.d/$VK_SUB_NAME-site-sub.conf" 644
 # vpnkit subscriptions. Токены не пишутся в журнал (P-50); чужой токен — обычный 404 витрины.
 location ^~ /u/ {
@@ -21,6 +24,7 @@ location ^~ /u/ {
     types { application/octet-stream vpnuri; }
     default_type text/plain;
     add_header Cache-Control "no-store" always;
+    include /etc/nginx/vpnkit.d/$VK_SUB_NAME-site-routing-header.conf;
     try_files \$uri =404;
 }
 

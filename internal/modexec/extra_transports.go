@@ -231,9 +231,33 @@ func prepareExitSocks(exit *inventory.Node, p map[string]string, sec *secrets.St
 		return nil, err
 	}
 	changed := false
-	p["SOCKS_PASSWORD"], err = ensure(sec, exit.Name+"/exit-socks/password", randomHex(24), &changed)
+	p["SOCKS_PASSWORD"], err = ensure(sec, ExitSocksPasswordKey(exit.Name), randomHex(24), &changed)
 	if err == nil && changed {
 		err = sec.Save()
 	}
+	return p, err
+}
+
+func ExitSocksPasswordKey(exit string) string { return exit + "/exit-socks/password" }
+
+// PublicSocksParams ties the forwarding endpoint to the same tunnel and Dante port as exit-socks.
+func PublicSocksParams(inv *inventory.Inventory, n *inventory.Node) (map[string]string, error) {
+	entry, exit, err := pair(inv)
+	if err != nil || n != entry || fmt.Sprint(exit.Modules["exit-socks"]["enabled"]) != "true" {
+		return nil, fmt.Errorf("public-socks: включите exit-socks на выходе каскада")
+	}
+	p := Params(n, "public-socks")
+	if err := transportPort(p, "PORT", "37320"); err != nil {
+		return nil, err
+	}
+	if p["PORT"] == p["SSH_PORT"] || p["PORT"] == "80" || p["PORT"] == "443" {
+		return nil, fmt.Errorf("public-socks: порт используется SSH или nginx")
+	}
+	proxy := Params(exit, "exit-socks")
+	if err := transportPort(proxy, "PORT", "1080"); err != nil {
+		return nil, err
+	}
+	p["EXIT_TUN"], p["ENTRY_TUN"], _, _, err = cascadeAddresses(exit)
+	p["EXIT_PORT"], p["EXIT_NODE"] = proxy["PORT"], exit.Name
 	return p, err
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,10 @@ func Prepare(inv *inventory.Inventory, n *inventory.Node, module string, sec *se
 		return prepareVKTurn(n, p, sec)
 	case "exit-socks":
 		return prepareExitSocks(n, p, sec)
+	case "public-socks":
+		return PublicSocksParams(inv, n)
+	case "gemini-route":
+		return prepareGeminiRoute(inv, n, p)
 	case "nginx-tls":
 		return prepareNginxTLS(n, p, sec)
 	case "xray":
@@ -61,11 +66,22 @@ func Prepare(inv *inventory.Inventory, n *inventory.Node, module string, sec *se
 	case "backup":
 		return prepareBackup(inv, n, p, sec)
 	case "relocate":
-		return prepareRelocate(inv, n, p)
+		return prepareRelocate(inv, n, p, sec)
 	case "traffic-guard":
 		return prepareTrafficGuard(inv, n, p)
 	case "monitoring":
 		return prepareMonitoring(inv, n, p, sec)
+	case "autoupdate":
+		entry, exit, err := pair(inv)
+		if err != nil {
+			return nil, err
+		}
+		exitIP, entryIP, _, _, err := cascadeAddresses(exit)
+		p["PEER_TUN"] = entryIP
+		if n == entry {
+			p["PEER_TUN"] = exitIP
+		}
+		return p, err
 	}
 	return p, nil
 }
@@ -238,7 +254,7 @@ func prepareCascade(inv *inventory.Inventory, n *inventory.Node, p map[string]st
 }
 
 // SecretParams — какие параметры не печатать в плане и журналах.
-var SecretParams = map[string]bool{"PRIVATE": true, "PRIV": true, "PSK": true, "HPK": true, "TG_TOKEN": true, "REALITY_PRIVATE": true, "REALITY_UUID": true, "REALITY_SHORT_ID": true, "CASCADE_UUID": true, "MIRROR_KEY": true, "CSQTT_PASSWORD": true, "CSQTT_ADMIN_PASSWORD": true, "WRAP_KEY": true, "SOCKS_PASSWORD": true, "TGBOT_TOKEN": true}
+var SecretParams = map[string]bool{"PRIVATE": true, "PRIV": true, "PSK": true, "HPK": true, "TG_TOKEN": true, "REALITY_PRIVATE": true, "REALITY_UUID": true, "REALITY_SHORT_ID": true, "CASCADE_UUID": true, "MIRROR_KEY": true, "CSQTT_PASSWORD": true, "CSQTT_ADMIN_PASSWORD": true, "WRAP_KEY": true, "SOCKS_PASSWORD": true, "TGBOT_TOKEN": true, "CF_DNS_TOKEN": true}
 
 // randInt — криптостойкое случайное число в [0, n).
 func randInt(n int64) int64 {
@@ -385,15 +401,50 @@ func prepareBackup(inv *inventory.Inventory, n *inventory.Node, p map[string]str
 	return p, nil
 }
 
+const DNSControlTokenKey = "_global/cloudflare/dns_token"
+
+var dnsControlTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
+
+func ValidDNSControlToken(token string) bool { return dnsControlTokenPattern.MatchString(token) }
+
 // prepareRelocate — имя узла, домен и сосед по каскаду для мастера переезда.
-func prepareRelocate(inv *inventory.Inventory, n *inventory.Node, p map[string]string) (map[string]string, error) {
+func prepareRelocate(inv *inventory.Inventory, n *inventory.Node, p map[string]string, sec *secrets.Store) (map[string]string, error) {
 	p["NODE"], p["DOMAIN"] = n.Name, inv.Domain
+	if sec != nil && inv.Domain != "" {
+		if token, ok := sec.Get(DNSControlTokenKey); ok && token != "" {
+			if !ValidDNSControlToken(token) || !validRealityName(inv.Domain) {
+				return nil, fmt.Errorf("relocate: неверные настройки Cloudflare")
+			}
+			var managed []string
+			for _, name := range names(n.Modules["nginx-tls"]["names"]) {
+				if validRealityName(name) && (name == inv.Domain || strings.HasSuffix(name, "."+inv.Domain)) {
+					managed = append(managed, name)
+				}
+			}
+			if len(managed) > 0 {
+				p["CF_DNS_TOKEN"], p["CF_DNS_NAMES"] = token, strings.Join(managed, " ")
+			}
+		}
+	}
 	if entry, exit, err := pair(inv); err == nil {
+		exitIP, entryIP, _, _, err := cascadeAddresses(exit)
+		if err != nil {
+			return nil, err
+		}
+		var peer *inventory.Node
 		switch n {
 		case entry:
-			p["PEER_NAME"] = exit.Name
+			peer, p["PEER_TUN"] = exit, exitIP
 		case exit:
-			p["PEER_NAME"] = entry.Name
+			peer, p["PEER_TUN"] = entry, entryIP
+		}
+		if peer != nil {
+			p["PEER_NAME"] = peer.Name
+			if name, err := tunnelName(peer); err == nil {
+				if ip := net.ParseIP(peer.Host); ip != nil && ip.To4() != nil && validRealityName(name) {
+					p["PEER_DNS"], p["PEER_IP"] = name, ip.String()
+				}
+			}
 		}
 	}
 	return p, nil

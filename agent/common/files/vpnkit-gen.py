@@ -12,6 +12,7 @@
   add <имя>        новый клиент → JSON со ссылками
   del <имя>        удалить клиента (его подписка перестаёт отвечать)
   show <имя>       JSON со ссылками клиента
+  disable|enable <имя>  временно отозвать или вернуть клиентский доступ
   amnezia-publish <имя>   опубликовать профиль vpn:// из stdin
   add-amnezia <имя>       создать подписку с профилем vpn:// из stdin
   amnezia-unpublish <имя> убрать ссылку на профиль
@@ -116,13 +117,17 @@ def ru_lists():
         nets = [l.strip() for l in open(RU_NETS) if l.strip()]
     except OSError:
         pass
-    try:
-        for line in open(SPLIT_CONF):
-            m = re.match(r"^server=/([^/]+)/", line)
-            if m:
-                zones.append(m.group(1))
-    except OSError:
-        pass
+    for config in (SPLIT_CONF, "/etc/dnsmasq.d/20-vpnkit-v2fly.conf", "/etc/dnsmasq.d/29-vpnkit-custom.conf"):
+        try:
+            with open(config) as stream:
+                for line in stream:
+                    if match := re.match(r"^server=/([^/]+)/", line):
+                        zones.append(match.group(1))
+        except OSError:
+            pass
+    custom = Path(ETC) / "custom-routes.json"
+    if custom.is_file():
+        nets.extend(json.loads(custom.read_text()).get("networks", []))
     return nets, sorted(set(zones))
 
 
@@ -132,7 +137,7 @@ def hy2_client_port(h):
 
 def xray_config(u, x, h=None):
     cascade = x.get("CASCADE") == "1"
-    clients = [{"id": c["uuid"], "email": n} for n, c in sorted(u["clients"].items())]
+    clients = [{"id": c["uuid"], "email": n} for n, c in sorted(u["clients"].items()) if not c.get("disabled")]
     nets, zones = ru_lists()
     if cascade and len(nets) < 5000:
         sys.exit(f"{RU_NETS}: {len(nets)} сетей — без списка российский трафик ушёл бы в каскад; нужен split-routing")
@@ -146,7 +151,17 @@ def xray_config(u, x, h=None):
     # клиентам нечего делать во внутренних сетях узла: панели, socks, соседние службы (P-17)
     rules.append({"ip": PRIVATE, "outboundTag": "block"})
     socks_domains = x.get("EXIT_SOCKS_DOMAINS", "").split() if cascade else []
+    gemini_domains = x.get("GEMINI_DOMAINS", "").split() if cascade else []
+    gemini_entry = bool(gemini_domains and x.get("GEMINI_SOCKS_ADDR"))
     socks_outbound = []
+    if gemini_entry:
+        rules.extend([
+            {"domain": ["domain:" + d for d in gemini_domains], "network": "udp", "outboundTag": "block"},
+            {"domain": ["domain:" + d for d in gemini_domains], "port": "443", "outboundTag": "gemini"},
+            {"inboundTag": ["gem-dns-in"], "outboundTag": "block"},
+        ])
+        socks_outbound.append({"tag": "gemini", "protocol": "socks", "settings": {"servers": [{
+            "address": x["GEMINI_SOCKS_ADDR"], "port": int(x.get("GEMINI_SOCKS_PORT", "10866"))}]}})
     if socks_domains:
         rules.append({"domain": ["domain:" + domain for domain in socks_domains], "outboundTag": "exit-socks"})
         socks_outbound.append({"tag": "exit-socks", "protocol": "socks", "settings": {"servers": [{
@@ -180,6 +195,12 @@ def xray_config(u, x, h=None):
         "tag": "hy2v-in", "protocol": "vless", "listen": "127.0.0.1", "port": hy2_personal,
         "settings": {"clients": clients, "decryption": "none"}, "sniffing": SNIFFING,
     }] if hy2_personal else []
+    gemini_inbounds = []
+    if gemini_entry:
+        gemini_inbounds.append({"tag": "gem-dns-in", "listen": x.get("GEMINI_LISTEN", "10.9.255.1"),
+            "port": int(x.get("GEMINI_PORT", "10867")), "protocol": "dokodemo-door",
+            "settings": {"address": "127.0.0.1", "port": 443, "network": "tcp"},
+            "sniffing": {"enabled": True, "destOverride": ["tls"], "metadataOnly": False, "routeOnly": False}})
     return {
         "log": {"loglevel": "warning"},
         "api": {"tag": "krot-stats", "listen": "127.0.0.1:10085", "services": ["StatsService"]},
@@ -201,10 +222,11 @@ def xray_config(u, x, h=None):
             # петлевой SOCKS: сюда sing-box сдаёт hysteria2 — маршрутизация одна на всех
             {"tag": "hy2-in", "listen": "127.0.0.1", "port": int(x["SOCKS_PORT"]), "protocol": "socks",
              "settings": {"auth": "noauth", "udp": True}, "sniffing": SNIFFING},
-        ] + hy2_inbounds,
+        ] + hy2_inbounds + gemini_inbounds,
         # первый outbound — по умолчанию: на entry всё не российское уходит в каскад
         "outbounds": ([out_cascade, out_direct] if cascade else [out_direct]) + ([out_ru] if warp else []) +
-                     socks_outbound + [{"tag": "block", "protocol": "blackhole"}],
+                     socks_outbound +
+                     [{"tag": "block", "protocol": "blackhole"}],
         # AsIs: домены ловятся доменными правилами, адреса — адресными, без резолва на каждое соединение
         "routing": {"domainStrategy": "AsIs", "rules": rules},
     }
@@ -219,6 +241,8 @@ def singbox_config(u, x, h):
     rules = []
     if access:
         for name, client in sorted(u["clients"].items()):
+            if client.get("disabled"):
+                continue
             tag = "hy2-user-" + name
             outbounds.append({"type": "vless", "tag": tag, "server": "127.0.0.1",
                               "server_port": access, "uuid": client["uuid"], "packet_encoding": "xudp"})
@@ -227,7 +251,7 @@ def singbox_config(u, x, h):
         "log": {"level": "warn", "timestamp": True},
         "inbounds": [{
             "type": "hysteria2", "tag": "hy2-in", "listen": "::", "listen_port": int(h["HY2_PORT"]),
-            "users": [{"name": n, "password": c["hy2"]} for n, c in sorted(u["clients"].items())],
+            "users": [{"name": n, "password": c["hy2"]} for n, c in sorted(u["clients"].items()) if not c.get("disabled")],
             # непрошенный запрос получает настоящую витрину, а не отказ
             "masquerade": "https://127.0.0.1:8444",
             "tls": {"enabled": True, "server_name": name,
@@ -293,6 +317,8 @@ def incy_import(url):
 def publish_incy_redirects(registry, sub):
     links = []
     for client in registry["clients"].values():
+        if client.get("disabled"):
+            continue
         profile = client.get("amnezia") or {}
         for token in {client["token"], profile.get("feed_token")} - {None}:
             if re.fullmatch(r"[a-f0-9]{32}", token) and (Path(sub["OUTDIR"]) / token).is_file():
@@ -319,6 +345,8 @@ def subs(u, x, h, s):
     combined = {}
     changed = False
     for name, c in u["clients"].items():
+        if c.get("disabled"):
+            continue
         profile = c.get("amnezia")
         if not profile:
             continue
@@ -332,6 +360,8 @@ def subs(u, x, h, s):
         save_users(u)
     want = set()
     for n, c in sorted(u["clients"].items()):
+        if c.get("disabled"):
+            continue
         proxy_links = links(n, c, u, x, h)
         body = base64.b64encode("\n".join(proxy_links).encode()).decode()
         path = os.path.join(outdir, c["token"])
@@ -357,7 +387,7 @@ def subs(u, x, h, s):
         os.unlink(os.path.join(outdir, f))
         gone += 1
     publish_incy_redirects(u, s)
-    return len(u["clients"]), gone
+    return sum(not c.get("disabled") for c in u["clients"].values()), gone
 
 
 STREAM_CONF = "/etc/nginx/stream.d/vpnkit-443.conf"
@@ -543,6 +573,30 @@ def tg_link(name, u, m):
 
 ROUTING_SRC = "https://raw.githubusercontent.com/hydraponique/roscomvpn-routing/main/{}/DEFAULT.JSON"
 ROUTING_CACHE = "/var/lib/vpnkit/routing"
+ROUTING_NGINX_DIR = "/etc/nginx/vpnkit.d"
+
+
+def publish_routing_nginx(files):
+    """Атомарно заменить связанные nginx-файлы и вернуть оба при ошибке проверки."""
+    old = {path: open(path).read() if os.path.exists(path) else None for path in files}
+    changed = [path for path, data in files.items() if old[path] != data]
+    if not changed:
+        return False
+    try:
+        for path in changed:
+            write_if_changed(path, files[path], 0o644)
+        check = subprocess.run(["nginx", "-t", "-q"], capture_output=True, text=True)
+        if check.returncode == 0:
+            subprocess.run(["systemctl", "reload", "nginx"], check=False)
+            return True
+        raise ValueError(check.stderr)
+    except Exception as e:
+        for path in changed:
+            if old[path] is None:
+                Path(path).unlink(missing_ok=True)
+            else:
+                write_if_changed(path, old[path], 0o644)
+        sys.exit(f"nginx отверг правила маршрутизации, вернул как было:\n{e}")
 
 
 def routing(s):
@@ -555,51 +609,46 @@ def routing(s):
     import urllib.request
     os.makedirs(ROUTING_CACHE, exist_ok=True)
     out, notes = [], []
+    incy_link = None
+    enabled = s.get("ROUTING", "1") == "1"
     for app, path in (("happ", "h"), ("incy", "i")):
         cache = f"{ROUTING_CACHE}/{app}.json"
         conf = None
-        if not os.path.exists(cache) or time.time() - os.path.getmtime(cache) > 20 * 3600:
+        if enabled and (not os.path.exists(cache) or time.time() - os.path.getmtime(cache) > 20 * 3600):
             try:
                 req = urllib.request.Request(ROUTING_SRC.format(app.upper()), headers={"User-Agent": "vpnkit"})
                 with urllib.request.urlopen(req, timeout=30) as r:
                     conf = json.loads(r.read().decode())
                 if not conf.get("DirectSites") or not conf.get("BlockSites"):
                     raise ValueError("в ответе нет маршрутных списков")
-                with open(cache + ".new", "w") as f:
-                    json.dump(conf, f, ensure_ascii=False)
-                os.replace(cache + ".new", cache)
+                write_if_changed(cache, json.dumps(conf, ensure_ascii=False), 0o644)
             except Exception as e:
                 conf = None
                 notes.append(f"{app}: источник недоступен ({e})")
-        if conf is None:
+        if enabled and conf is None:
             if not os.path.exists(cache):
                 notes.append(f"{app}: нет и кэша — ссылка /{path} не раздаётся")
                 continue
             conf = json.load(open(cache))
+        if not enabled:
+            continue
         conf["Name"] = s.get("ROUTING_NAME") or "VPN"
         conf["LastUpdated"] = str(int(os.path.getmtime(cache)))
         body = json.dumps(conf, ensure_ascii=False, separators=(",", ":"))
         link = f"{app}://routing/onadd/" + b64.b64encode(body.encode()).decode()
+        if app == "incy":
+            incy_link = link
         out.append(f'location = /{path} {{\n    access_log off;\n    add_header Cache-Control "no-store" always;\n'
                    f'    return 302 "{link}";\n}}\n')
-    snippet = f"/etc/nginx/vpnkit.d/{s['SUB_NAME']}-site-routing.conf"
+    snippet = f"{ROUTING_NGINX_DIR}/{s['SUB_NAME']}-site-routing.conf"
+    header = f"{ROUTING_NGINX_DIR}/{s['SUB_NAME']}-site-routing-header.conf"
     data = "# vpnkit: правила маршрутизации для Happ (/h) и INCY (/i). Пишет vpnkit-gen.py.\n" + "".join(out)
-    if os.path.exists(snippet) and open(snippet).read() == data:
-        return "", notes
-    old = open(snippet).read() if os.path.exists(snippet) else None
-    with open(snippet, "w") as f:
-        f.write(data)
-    os.chmod(snippet, 0o644)
-    r = subprocess.run(["nginx", "-t", "-q"], capture_output=True, text=True)
-    if r.returncode != 0:
-        if old is None:
-            os.unlink(snippet)
-        else:
-            with open(snippet, "w") as f:
-                f.write(old)
-        sys.exit(f"nginx отверг правила маршрутизации, вернул как было:\n{r.stderr}")
-    subprocess.run(["systemctl", "reload", "nginx"], check=False)
-    return "правила Happ/INCY обновлены", notes
+    header_data = "# vpnkit: заголовок routing для подписок INCY. Пишет vpnkit-gen.py.\n"
+    if incy_link:
+        header_data += f'add_header routing "{incy_link}" always;\n'
+    os.makedirs(os.path.dirname(snippet), exist_ok=True)
+    changed = publish_routing_nginx({snippet: data, header: header_data})
+    return ("правила Happ/INCY обновлены" if changed else ""), notes
 
 
 def restart_if(unit, changed):
@@ -615,12 +664,14 @@ def restart_if(unit, changed):
 
 def build(quiet=False):
     u = load_users()
-    x, h, s, m = env("xray"), env("hy2"), env("sub"), env("mtproxy")
+    x, h, s, m, g = env("xray"), env("hy2"), env("sub"), env("mtproxy"), env("gemini-route")
     msg = []
     st = apply_stream(m)
     if st:
         msg.append(st)
     if x:
+        if g:
+            x = dict(x, **g)
         changed = False
         for c in u["clients"].values():   # недостающие секреты (клиент старой схемы, новый модуль)
             for k, gen in (("token", lambda: secrets.token_hex(16)), ("hy2", lambda: secrets.token_urlsafe(16))):
@@ -641,9 +692,8 @@ def build(quiet=False):
         if s:
             n, gone = subs(u, x, h, s)
             msg.append(f"подписок: {n}" + (f", отозвано {gone}" if gone else ""))
-            if s.get("ROUTING", "1") == "1":
-                r, notes = routing(s)
-                msg += [t for t in [r] + notes if t]
+            r, notes = routing(s)
+            msg += [t for t in [r] + notes if t]
     if m and m.get("BACKEND") == "mtproxyl":
         msg.append(f"MTProxyL: {len(mtproxyl_users())} пользователей")
     elif m:
@@ -655,11 +705,19 @@ def build(quiet=False):
 def card(name, u):
     x, h, s = env("xray"), env("hy2"), env("sub")
     c = u["clients"][name]
-    out = {"name": name, "links": links(name, c, u, x, h)}
+    out = {"name": name, "disabled": bool(c.get("disabled"))}
+    profile = c.get("amnezia")
+    if profile and profile.get("local_public"):
+        out["awg_managed"] = True
+    elif profile:
+        # Imported AWG is owned by its external controller and cannot be stopped safely here.
+        out["awg_external"] = True
+    if c.get("disabled"):
+        return out
+    out["links"] = links(name, c, u, x, h)
     if s:
         prefix = f"https://{s['SUB_NAME']}/u/"
         out["sub_url"] = prefix + c["token"]
-        profile = c.get("amnezia")
         if profile:
             out["amnezia_url"] = prefix + profile["token"] + ".vpnuri"
             feed_id = profile.get("feed_token")
@@ -795,8 +853,10 @@ def local_awg_remove(name, public):
     with open(ETC + "/.client.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         original = path.read_text()
-        pattern = (r"(?m)^# name: " + re.escape(name) + r"\n\[Peer\]\nPublicKey = " + re.escape(public) +
-                   r"\nPresharedKey = [^\n]*\nAllowedIPs = [^\n]*\n")
+        marker = r"(?:#~ )?"
+        pattern = (r"(?m)^" + marker + r"# name: " + re.escape(name) + r"\n" + marker + r"\[Peer\]\n" +
+                   marker + r"PublicKey = " + re.escape(public) + r"\n" + marker + r"PresharedKey = [^\n]*\n" +
+                   marker + r"AllowedIPs = [^\n]*\n")
         updated, count = re.subn(pattern, "", original, count=1)
         if not count:
             return
@@ -805,6 +865,67 @@ def local_awg_remove(name, public):
         except (OSError, subprocess.SubprocessError):
             update_awg_file(path, original)
             sys.exit("не удалось удалить пир AmneziaWG")
+
+
+def local_awg_set(name, public, enabled):
+    """Hide or restore one vpnkit-owned AWG peer without regenerating its keys."""
+    _, path = local_awg_config()
+    with open(ETC + "/.client.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        original = path.read_text()
+        lines = original.splitlines(keepends=True)
+        marker = "#~ # name: " + name
+        start = next((i for i, line in enumerate(lines) if line.rstrip("\n") in ("# name: " + name, marker)), None)
+        if start is None:
+            sys.exit("пир AmneziaWG не найден")
+        end = start + 1
+        while end < len(lines) and lines[end].strip():
+            end += 1
+        stanza = lines[start:end]
+        disabled = stanza[0].startswith("#~ ")
+        if disabled == (not enabled):
+            return
+        public_line = next((line.removeprefix("#~ ") for line in stanza if line.removeprefix("#~ ").startswith("PublicKey = ")), "")
+        if public_line.strip() != "PublicKey = " + public:
+            sys.exit("пир AmneziaWG не совпадает с профилем")
+        lines[start:end] = ([line.removeprefix("#~ ") for line in stanza] if enabled
+                            else ["#~ " + line for line in stanza])
+        updated = "".join(lines)
+        try:
+            update_awg_file(path, updated)
+        except (OSError, subprocess.SubprocessError):
+            update_awg_file(path, original)
+            sys.exit("не удалось изменить пир AmneziaWG")
+
+
+def set_client_enabled(name, u, enabled):
+    """Toggle all vpnkit-owned client surfaces and restore the old registry on build failure."""
+    client = u["clients"][name]
+    if bool(client.get("disabled")) == (not enabled):
+        return
+    profile = client.get("amnezia") or {}
+    public = profile.get("local_public")
+    if public:
+        local_awg_set(name, public, enabled)
+    old = json.loads(json.dumps(u))
+    if enabled:
+        client.pop("disabled", None)
+    else:
+        client["disabled"] = True
+    try:
+        save_users(u)
+        build(quiet=True)
+    except (Exception, SystemExit):
+        # Config validation/reload may fail after files changed; restore the registry and rebuild it.
+        save_users(old)
+        u.clear()
+        u.update(old)
+        try:
+            build(quiet=True)
+        finally:
+            if public:
+                local_awg_set(name, public, not enabled)
+        raise
 
 
 def add_amnezia(name, u, local=False):
@@ -914,7 +1035,7 @@ def main():
             print("\n".join(names))
         return
     commands = ("add", "del", "show") if tg else (
-        "add", "add-amnezia", "del", "show", "amnezia-publish", "amnezia-unpublish")
+        "add", "add-amnezia", "add-local-awg", "del", "show", "disable", "enable", "amnezia-publish", "amnezia-unpublish")
     if len(a) != 2 or cmd not in commands:
         sys.exit("использование: vpnkit-gen.py build | [tg-]list | [tg-]add|del|show <имя>")
     name = a[1]
@@ -939,6 +1060,11 @@ def main():
         if name not in u[reg]:
             sys.exit(f"клиента {name} нет")
         publish_amnezia(cmd, name, u)
+    elif cmd in ("disable", "enable"):
+        if name not in u[reg]:
+            sys.exit(f"клиента {name} нет")
+        set_client_enabled(name, u, cmd == "enable")
+        print(json.dumps(card(name, load_users()), ensure_ascii=False))
     elif cmd == "del":
         if name not in u[reg]:
             sys.exit(f"клиента {name} нет")

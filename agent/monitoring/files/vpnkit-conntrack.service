@@ -1,0 +1,17 @@
+[Unit]
+Description=Monitor connection tracking pressure on the VPN exit
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vpnkit-conntrack
+TimeoutStartSec=35s
+StateDirectory=vpnkit-conntrack
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/var/lib/vpnkit

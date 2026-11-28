@@ -10,7 +10,7 @@
 set -u
 ROOT=${REIP_ROOT:-}
 # Файлы Крота, где прошиты адреса. Свои добавляйте по одному пути в строке в /etc/vpnkit/reip.extra.
-FILES="/etc/network/interfaces /etc/network/interfaces.d/ipv6-link /etc/hosts /etc/vpnkit/*.conf /etc/vpnkit/cascade/*.json /etc/traffic-guard.exempt
+FILES="/etc/network/interfaces /etc/network/interfaces.d/ipv6-link /etc/hosts /etc/vpnkit/*.conf /etc/vpnkit/cascade/*.json /etc/vpnkit/peerfollow.json /etc/vpnkit/xray.env /etc/traffic-guard.exempt
 /etc/amnezia/amneziawg/*.conf /etc/wireguard/*.conf /etc/sing-box/*.json /etc/telemt/telemt.toml /opt/mtproxyl/mtproxy/telemt.toml
 /etc/aivpn/server.json /etc/nftables.conf /etc/nftables.d/*.nft /var/lib/vpnkit/node.addr $(cat "$ROOT/etc/vpnkit/reip.extra" 2>/dev/null)"
 UNITS="awg-quick@awg0 awg-quick@awg1 awg-quick@awg2 traffic-guard telemt mtproxyl-telemt sing-box xray warp-ru nginx

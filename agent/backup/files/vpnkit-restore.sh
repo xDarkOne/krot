@@ -181,7 +181,7 @@ if [ -d "$STAGE/usr/local/etc/xray" ] && [ ! -x "$STAGE/usr/local/bin/xray" ] &&
 fi
 
 # Установка sing-box (.deb) с проверкой SHA-256
-if [ -d "$STAGE/etc/sing-box" ] && ! command -v sing-box >/dev/null 2>&1; then
+if [ -d "$STAGE/etc/sing-box" ] && [ ! -x "$STAGE/usr/bin/sing-box" ] && ! command -v sing-box >/dev/null 2>&1; then
   log "Скачиваю и ставлю sing-box (.deb)..."
   STMP=$(mktemp -d)
   rel=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest)
@@ -305,11 +305,12 @@ systemctl daemon-reload
 
 failed=0
 for u in nftables.service fail2ban.service awg-quick@awg0.service awg-quick@awg1.service awg-quick@awg2.service dnsmasq.service danted.service \
-         vpnkit-cascade-xray vpnkit-cascade-tun vpnkit-cascade-watch \
+         vpnkit-cascade-xray vpnkit-cascade-tun vpnkit-cascade-watch vpnkit-gemini.service vpnkit-gemini-lo.service \
          telemt mtproxyl-telemt mtproxyl-zapret2 mtproxyl-panel mtproxyl-tgbot \
          vpn-bot vpnkit-panel csqtt aivpn-server warp-ru traffic-guard \
          vpn-stats.timer vpnkit-panel-reminders.timer vpnkit-watch.timer vpnkit-load.timer \
-         vpnkit-backup.timer vpnkit-backup-peer.socket vpnkit-backup-pull.timer vpnkit-gen.timer; do
+         vpnkit-backup.timer vpnkit-backup-peer.socket vpnkit-backup-pull.timer vpnkit-gen.timer \
+         vpnkit-conntrack.timer vpnkit-peerfollow.timer vpnkit-gemini-rules.timer autoupdate.timer; do
   [[ "$u" == *.* ]] || u=$u.service
   if [ -e "/etc/systemd/system/$u" ] || [ -e "/etc/systemd/system/multi-user.target.wants/$u" ]; then
     case "$u" in

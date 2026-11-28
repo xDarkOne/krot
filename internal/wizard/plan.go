@@ -194,6 +194,14 @@ func Plan(inv *inventory.Inventory, installed map[string][]string) ([]Step, erro
 	for r, n := range byRole {
 		sel[r] = Select(topo, n)
 	}
+	if sel["entry"]["public-socks"].On {
+		if _, err := modexec.PublicSocksParams(inv, byRole["entry"]); err != nil {
+			return nil, err
+		}
+	}
+	if sel["entry"]["gemini-route"].On != sel["exit"]["gemini-route"].On {
+		return nil, fmt.Errorf("gemini-route нужно включить на обоих узлах; входу также нужны xray и split-routing")
+	}
 	var out []Step
 	for _, m := range modules.Offered() {
 		for _, role := range m.Catalog.Place[topo] {

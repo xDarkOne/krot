@@ -26,7 +26,6 @@ import uuid
 from collections import defaultdict
 from contextlib import closing
 
-from PIL import Image, ImageDraw, ImageFont
 
 ENV = "/etc/vpnkit/alert.env"
 GEN = "/usr/local/sbin/vpnkit-gen.py"
@@ -257,6 +256,8 @@ def stats_text(days):
 
 
 def dashboard_canvas(height):
+    from PIL import Image, ImageDraw, ImageFont
+
     image = Image.new("RGB", (760, height), BACKGROUND)
     draw = ImageDraw.Draw(image)
 
@@ -437,7 +438,7 @@ def show_traffic(chat, days, message=None):
         registered = awg_peers().keys()
         active = len(registered & peers.keys())
         png = traffic_card(days, labels, bins, active, len(registered))
-    except (sqlite3.Error, OSError):
+    except (sqlite3.Error, OSError, ImportError):
         send(chat, "Не удалось загрузить статистику трафика.", menu("traffic", days))
         return
     totals = {protocol: sum(values.get(protocol, 0) for values in bins) for protocol in PROTOCOLS}
@@ -460,7 +461,7 @@ def show_status(chat, message=None, details=False):
     protocols = protocol_states(services, interfaces)
     try:
         png = status_card(metrics, protocols)
-    except OSError:
+    except (OSError, ImportError):
         send(chat, status_text(metrics, services, interfaces), keyboard)
         return
     caption = "\n".join(["Состояние служб на узле", *(f"{label}: {value}" for value, label in metrics),

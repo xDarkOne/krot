@@ -28,11 +28,13 @@ fail() { log "ОШИБКА: $*"; exit 1; }
 : "${NODE:?}" "${PATHS:?}" "${KEEP:=7}" "${PEER:=}" "${PEER_KEEP:=7}" "${EXCLUDES:=}" "${SQLITE:=}"
 [ -s "$RCPT" ] || fail "нет $RCPT — некому шифровать"
 mkdir -p "$OUT" "$PEER_DIR"; chmod 700 "$OUT" "$PEER_DIR"
-rm -f "$OUT"/*.part "$PEER_DIR"/*.part
+exec 9>"$OUT/.lock"
+flock -n 9 || fail "копия этого узла уже создаётся"
+rm -f "$OUT"/*.part
 
 ts=$(date +%Y%m%d-%H%M%S)
 name="$NODE-$ts"
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"; rm -f "$OUT/$name.tar.gz.age.part"' EXIT
 
 # 1. целостные копии баз SQLite (живые базы с WAL нельзя просто tar-ить)
 mkdir -p "$tmp/sqlite" "$tmp/meta"
@@ -109,8 +111,8 @@ set -e
 set -o pipefail
 { grep -vE 'Removing leading|socket ignored' "$tmp/tar.err" || true; } | head -5 | while read -r l; do log "tar: $l"; done
 # tar: 0 — хорошо, 1 — файл менялся во время чтения (архив цел), больше — ошибка
-[ "${rc[0]}" -le 1 ] || fail "tar завершился с кодом ${rc[0]}"
 [ "${rc[1]}" -eq 0 ] || fail "age завершился с кодом ${rc[1]}"
+[ "${rc[0]}" -le 1 ] || fail "tar завершился с кодом ${rc[0]}"
 mv "$OUT/$name.tar.gz.age.part" "$OUT/$name.tar.gz.age"
 sha256sum "$OUT/$name.tar.gz.age" | awk '{print $1}' > "$OUT/$name.sha256"
 size=$(du -h "$OUT/$name.tar.gz.age" | cut -f1)
